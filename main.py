@@ -28,8 +28,8 @@ import utils_geometry as geo
 from agent import MAX_ROUNDS, AgentHandler, DroneParams
 from environment import Environment, TargetType
 
-RECORD = False
-RECORD_DIR = os.environ.get("LOG_DIR", ".")
+RECORD = False                  # default for --record / --no-record
+RECORD_DIR = os.environ.get("LOG_DIR", ".")   # default for --record-dir
 
 HEADLESS = not os.environ.get("DISPLAY")
 
@@ -114,8 +114,9 @@ class Simulation:
                 return False
 
     def check_all_agents_home(self):
+        # A drone lost to an empty battery is out of the mission; the rest must be home
         return all(
-                    geo.point_distance(agent.location, [0, 0, 0]) < 1
+                    getattr(agent, "lost", False) or geo.point_distance(agent.location, [0, 0, 0]) < 1
                     for agent in self.handler.agents
                 )
 
@@ -509,6 +510,11 @@ def parse_args():
     parser.add_argument("--seed-file", default=None,
                         help="text file of integers, one per line ('#' comments and blank lines allowed); "
                              "run i uses line i as its scenario seed. Cannot be combined with --seed")
+    parser.add_argument("--record", action=argparse.BooleanOptionalAction, default=RECORD,
+                        help=f"save frames, rounds.jsonl and output for replay.py (default: {'on' if RECORD else 'off'}; "
+                             "ignored with --parallel above 1)")
+    parser.add_argument("--record-dir", default=RECORD_DIR,
+                        help="folder for recordings, and for parallel batch output (default: $LOG_DIR, else the current folder)")
     parser.add_argument("--parallel", type=int, default=PARALLEL,
                         help="simulations to run at once; above 1 runs headless, one process per run")
     parser.add_argument("--planner", choices=["llm", "htn_llm", "hybrid", "htn"], default=None,
@@ -540,6 +546,14 @@ def parse_args():
                         help="llm planner: list completed targets and say when a drone is standing at one")
     parser.add_argument("--llm-guide", choices=["on", "off"], default=None,
                         help="llm planner: coordination guidance in the system prompt")
+    parser.add_argument("--battery-range", type=str, default=None,
+                        help="flight on a full battery in meters, or 'off' (BATTERY_RANGE_M)")
+    parser.add_argument("--battery-drain", choices=["distance", "airtime"], default=None,
+                        help="battery drains only while flying (distance) or every round in the air (airtime)")
+    parser.add_argument("--recharge-rounds", type=float, default=None,
+                        help="rounds to charge from empty to full at the base (BATTERY_RECHARGE_ROUNDS)")
+    parser.add_argument("--deadlines", type=str, default=None,
+                        help="share of targets with a deadline (e.g. 0.33), or 'off' (DEADLINE_FRACTION)")
     parser.add_argument("--message-overflow", choices=["truncate", "drop"], default=None,
                         help="what happens to an over-limit message: cut to the limit, or never delivered")
     parser.add_argument("--slot-rule", choices=["sector", "none"], default=None,
@@ -648,6 +662,14 @@ def apply_agent_settings(args):
         agent_mod.LLM_COORDINATION_GUIDE = args.llm_guide == "on"
     if args.message_overflow is not None:
         agent_mod.MESSAGE_OVERFLOW = args.message_overflow
+    if args.battery_range is not None:
+        agent_mod.BATTERY_RANGE_M = None if args.battery_range.lower() == "off" else float(args.battery_range)
+    if args.battery_drain is not None:
+        agent_mod.BATTERY_DRAIN = args.battery_drain
+    if args.recharge_rounds is not None:
+        agent_mod.BATTERY_RECHARGE_ROUNDS = args.recharge_rounds
+    if args.deadlines is not None:
+        agent_mod.DEADLINE_FRACTION = 0 if args.deadlines.lower() == "off" else float(args.deadlines)
     if args.llm_framing is not None:
         agent_mod.HYBRID_LLM_FRAMING = args.llm_framing
     if args.brief_worksheet is not None:
@@ -664,6 +686,9 @@ def apply_agent_settings(args):
         agent_mod.SHOW_OWN_LOCATION = agent_mod.SHOW_TARGET_COORDS = args.llm_sees_coords == "on"
     if args.comms_quality is not None:
         DRONE_OVERRIDES["comms_quality"] = args.comms_quality
+    print(f"Constraints: battery={agent_mod.BATTERY_RANGE_M} m ({agent_mod.BATTERY_DRAIN}), "
+          f"recharge={agent_mod.BATTERY_RECHARGE_ROUNDS} rounds, deadlines={agent_mod.DEADLINE_FRACTION} of targets "
+          f"in rounds {agent_mod.DEADLINE_ROUNDS}")
     print(f"Messages: limit={agent_mod.MESSAGE_MAX_CHARS}, overflow={agent_mod.MESSAGE_OVERFLOW}, "
           f"codebook encoding={agent_mod.MESSAGE_ENCODING}")
     if agent_mod.PLANNER_MODE == "llm":
@@ -684,6 +709,7 @@ def apply_agent_settings(args):
 
 if __name__ == "__main__":
     args = parse_args()
+    RECORD, RECORD_DIR = args.record, args.record_dir
     apply_agent_settings(args)
     run_seeds = resolve_run_seeds(args)
     session = time.strftime("%Y%m%d_%H%M%S") + f"_{socket.gethostname()}_{os.getpid()}"

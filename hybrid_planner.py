@@ -955,7 +955,7 @@ class HybridPlanner:
 
     # -- planning ---------------------------------------------------------------
     def plan(self, agent_index, num_agents, targets, scene, ask_llm=None):
-        """Returns ("FLY", idx) | ("IDLE", None) | ("RECALL", None).
+        """Returns ("FLY", idx) | ("IDLE", None) | ("RECALL", None) | ("RECHARGE", None).
         ask_llm(system_prompt, user_prompt, key, ids) -> parsed JSON dict or None. `key` names the reply's
         top-level field ("answers", "covered" or "beliefs") and `ids` the entries it must contain, so the caller
         can constrain the reply's format to exactly those.
@@ -1047,7 +1047,10 @@ class HybridPlanner:
         known = self._known_with_findings(scene, targets)
         claims = Counter(b.target for b in self.beliefs.values()
                          if isinstance(b.target, int) and not self._dead(b.target, targets))
+        home = (0.0, 0.0, 0.0)
+        battery = scene.get("battery_m") if scene.get("battery_full_m") else None
         best = None
+        out_of_reach = False
         for i, t in enumerate(targets):
             if t.cleared:
                 continue
@@ -1057,9 +1060,14 @@ class HybridPlanner:
             if claims[i] >= need:
                 continue
             d = math.dist(scene["location"], t.get_location())
+            if battery is not None and battery - d < math.dist(t.get_location(), home):
+                out_of_reach = True             # battery reserve: the flight home must remain possible
+                continue
             if best is None or d < best[0]:
                 best = (d, i)
-        return ("FLY", best[1]) if best else ("IDLE", None)
+        if best:
+            return "FLY", best[1]
+        return ("RECHARGE", None) if out_of_reach else ("IDLE", None)
 
     # -- messaging -----------------------------------------------------------------
     def message_for(self, kind, target, targets, scene):
@@ -1069,4 +1077,6 @@ class HybridPlanner:
             known = self._known_with_findings(scene, targets)
             findings = {i: t.target_type for i, t in enumerate(targets) if not t.cleared and known(t)}
         max_bits = None if self.cfg.message_max_chars is None else 8 * self.cfg.message_max_chars
+        if kind == "RECHARGE":                  # to teammates a recharging drone is simply not claiming a target
+            kind, target = "IDLE", None
         return Codebook.encode(kind, target, findings, len(targets), max_bits, self.cfg.encoding)

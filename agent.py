@@ -1,6 +1,7 @@
 import csv
 import io
 import json
+import math
 import os
 import random
 import re
@@ -138,6 +139,18 @@ LLM_TAG_REPORTS = 3            # ...and lists up to this many other incomplete J
 LLM_SHOW_COMPLETED = True      # list completed targets, and tell a drone when the target it is at is already complete
                                # (otherwise a completed target just disappears from the list, and drones that arrive
                                # after it was cleared wait there for a "type reveal" that never comes)
+
+## Mission constraints (known at launch to every planner: the HTN/hybrid planner gets them as data, the LLM agent
+## in its system prompt and in every decision prompt)
+BATTERY_RANGE_M = 10000        # flight on a full charge, in meters; None = no battery constraint
+BATTERY_DRAIN = "distance"     # "distance": only flying drains the battery | "airtime": hovering at a target or idling
+                               # in the air drains it at the cruise rate too (one round aloft = drone_velocity meters)
+BATTERY_RECHARGE_ROUNDS = 10   # rounds to charge from empty to full at the base (proportional to the charge put back);
+                               # a drone that runs out of battery away from the base is lost for the rest of the mission
+DEADLINE_FRACTION = 1 / 3      # share of the targets (at least one) that get a deadline; 0 = no deadlines
+DEADLINE_ROUNDS = (30, 60)     # each deadline is a round drawn uniformly from this range (inclusive); a task completed
+                               # after its deadline must still be completed, and counts as a missed deadline
+DEADLINE_WEIGHT = 5.0          # HTN/hybrid: plan cost of finishing a task one round late, in rounds of mission time
 
 ## Obstacles and other complications
 
@@ -328,7 +341,7 @@ def make_htn_planner():
     if HTN_BACKEND == "hierarchical":
         return HierarchicalHTNPlanner(HTN_TIME_BUDGET_SECONDS, home=HOME,
                                       horizon_rounds=MAX_ROUNDS if HTN_ENFORCE_HORIZON else None,
-                                      hold_cost=HTN_HOLD_COST)
+                                      hold_cost=HTN_HOLD_COST, deadline_weight=DEADLINE_WEIGHT)
     raise ValueError(f"unknown HTN_BACKEND {HTN_BACKEND!r}")
 
 # Tolerates raw newlines inside JSON strings (a failure the model produces now and then)
@@ -376,7 +389,7 @@ def compute_velocity(agent, environment, wind):
     if target is None or target == -1:
         return [0, 0, 0]
 
-    if target == "Home":
+    if target in ("Home", "Recharge"):
         distance = geo.point_distance(agent.location, HOME)
         if distance < 1:
             return [0, 0, 0]
@@ -399,7 +412,7 @@ def compute_velocity(agent, environment, wind):
     return [cmd[0] + wind[0], cmd[1] + wind[1], cmd[2]]
 
 def build_schema():
-    actions = ["IDLE", "RECALL"] + [f"FLY {t}" for t in range(100)]
+    actions = ["IDLE", "RECALL"] + (["RECHARGE"] if BATTERY_RANGE_M else []) + [f"FLY {t}" for t in range(100)]
     return {
         "type": "object",
         "properties": {
@@ -410,6 +423,23 @@ def build_schema():
         "required": ["thought", "action", "message"],
         "additionalProperties": False,
     }
+
+def make_deadlines(targets):
+    """target index -> deadline round. Drawn from the target layout itself, so a mission gets the same deadlines
+    under every planner and communication setting, and the scenario's own random stream is left untouched."""
+    if not DEADLINE_FRACTION or not targets:
+        return {}
+    import hashlib
+    key = ";".join(f"{t.north_m:.3f},{t.east_m:.3f}" for t in targets)
+    rng = random.Random(int(hashlib.sha256(key.encode()).hexdigest()[:16], 16))
+    count = max(1, round(DEADLINE_FRACTION * len(targets)))
+    lo, hi = DEADLINE_ROUNDS
+    return {i: rng.randint(lo, hi) for i in sorted(rng.sample(range(len(targets)), count))}
+
+
+def at_home(location):
+    return geo.point_distance(location, HOME) < 1
+
 
 def build_coverage_schema(targets):
     """Schema for a coverage query: one true/false entry per target being judged."""
@@ -512,6 +542,11 @@ class Agent:
         self.message_round = None        # round the displayed message was sent (LLM_MESSAGE_AGE)
         self.recalls_refused = 0         # RECALLs refused while targets were incomplete (LLM_RECALL_RULE)
         self.recall_refused_round = None
+        self.battery_m = BATTERY_RANGE_M if BATTERY_RANGE_M else math.inf   # charge left, in meters of flight
+        self.min_battery_m = self.battery_m
+        self.recharges = 0               # RECHARGE trips started
+        self.lost = False                # ran out of battery away from the base; out of the mission for good
+        self.lost_round = None
 
         p = params or DroneParams()
         self.comms_quality = p.comms_quality
@@ -734,6 +769,11 @@ class AgentHandler:
             if LLM_COORDINATION_GUIDE:
                 self.system_prompt += LLM_COORDINATION_TEXT
 
+        self.deadlines = make_deadlines(self.environment.target_locations) if scenario == 1 else {}
+        self.completed_round = {}        # target index -> rounds elapsed when it was completed
+        if scenario == 1:
+            self.system_prompt += self._constraints_text()
+
         if scenario == 1 and getattr(self.environment, "brief", ""):
             self.system_prompt += f"\nMISSION BRIEF:\n{self.environment.brief}\n"
 
@@ -774,6 +814,76 @@ class AgentHandler:
             self._print_launch_info(scenario)
 
 
+    # Mission constraints ----------------------------------------------------
+    def _constraints_text(self):
+        """The constraints as the LLM agent's system prompt states them."""
+        text = ""
+        if BATTERY_RANGE_M:
+            drain = ("Only flying uses battery." if BATTERY_DRAIN == "distance" else
+                     f"Every round in the air uses battery, flying or not (one round = "
+                     f"{self.drone_params[0].drone_velocity if getattr(self, 'drone_params', None) else 100:g} m).")
+            text += (f"\nNOTE: BATTERY. A full battery lasts {BATTERY_RANGE_M:,.0f} m of flight. {drain} "
+                     f"The action \"RECHARGE\" flies you to the base and charges you; a full charge from empty takes "
+                     f"{BATTERY_RECHARGE_ROUNDS} rounds, you are not prompted while charging, and you continue the "
+                     f"mission once charged. If your battery runs out anywhere but the base, your drone is LOST for "
+                     f"the rest of the mission. Each prompt shows your battery, the battery needed to fly home, and "
+                     f"for each target the battery needed to fly there and then home.\n")
+        if self.deadlines:
+            text += ("\nNOTE: DEADLINES. Some targets must be completed by a given round, shown next to them. A target "
+                     "completed after its deadline must still be completed, but counts as a missed deadline.\n")
+        return text
+
+    def _battery_text(self, agent):
+        if not BATTERY_RANGE_M:
+            return ""
+        home = geo.point_distance(agent.location, HOME)
+        warn = "  WARNING: RECHARGE now or you may be lost." if agent.battery_m - home < 1000 else ""
+        return (f"YOUR BATTERY: {max(agent.battery_m, 0):,.0f} m of {BATTERY_RANGE_M:,.0f} m; flying home from here "
+                f"uses {home:,.0f} m.{warn}\n")
+
+    def _deadline_text(self, idx):
+        d = self.deadlines.get(idx)
+        if d is None:
+            return ""
+        left = d - self.num_rounds
+        return f", deadline round {d} ({left} rounds left)" if left > 0 else f", deadline round {d} (MISSED)"
+
+    def _drain_battery(self, agent, step_distance):
+        """After a move: drain the battery and lose the drone if it is empty away from the base."""
+        if not BATTERY_RANGE_M or agent.lost:
+            return
+        if BATTERY_DRAIN == "airtime":
+            used = 0.0 if at_home(agent.location) and step_distance == 0 else max(step_distance, agent.drone_velocity)
+        else:
+            used = step_distance
+        agent.battery_m -= used
+        agent.min_battery_m = min(agent.min_battery_m, agent.battery_m)
+        if agent.battery_m < -1.0 and not at_home(agent.location):
+            agent.lost, agent.lost_round = True, self.num_rounds
+            agent.inaction, agent.target_index, agent.velocity = True, None, [0, 0, 0]
+            agent.displayed_message = "Communication Failure."
+            print(f"Agent {agent.agent_index} ran out of battery at round {self.num_rounds} and is LOST.")
+
+    def _charge(self, agent):
+        """At the base with RECHARGE: charge for a round; once full, the drone is free to be prompted again."""
+        if agent.target_index != "Recharge" or not at_home(agent.location):
+            return
+        agent.battery_m = min(BATTERY_RANGE_M, agent.battery_m + BATTERY_RANGE_M / max(BATTERY_RECHARGE_ROUNDS, 1e-9))
+        if agent.battery_m >= BATTERY_RANGE_M - 1e-6:
+            agent.target_index = None
+            print(f"Agent {agent.agent_index} is fully charged (round {self.num_rounds}).")
+
+    def _deadline_stats(self):
+        if not self.deadlines:
+            return 0, 0, 0
+        missed, late = 0, 0
+        for i, d in self.deadlines.items():
+            done = self.completed_round.get(i, self.num_rounds if not self.environment.target_locations[i].cleared else None)
+            if done is not None and done > d:
+                missed += 1
+                late += done - d
+        return len(self.deadlines), missed, late
+
     # PRINT_LAUNCH_INFO -------------------------------------------------------
     def _print_launch_info(self, scenario):
         env, bar = self.environment, "=" * 78
@@ -786,6 +896,11 @@ class AgentHandler:
             out.append(f"  Agent {i}: speed {p.drone_velocity} m/round, comms quality {p.comms_quality}, "
                        f"comms range {'unlimited' if p.comms_distance == -1 else f'{p.comms_distance} m'}, "
                        f"start {a.location[0]:.0f}, {a.location[1]:.0f}")
+        out.append("Constraints: " + (f"battery {BATTERY_RANGE_M:,.0f} m ({BATTERY_DRAIN} drain), full recharge "
+                                      f"{BATTERY_RECHARGE_ROUNDS} rounds, lost when empty away from base"
+                                      if BATTERY_RANGE_M else "no battery limit")
+                   + " | deadlines: " + (", ".join(f"target {i} by round {d}" for i, d in self.deadlines.items())
+                                         if self.deadlines else "none"))
         brief = getattr(env, "brief", "")
         out.append("\nMISSION BRIEF:")
         out.append(brief if brief else "  (none: this run has no mission brief)")
@@ -907,7 +1022,9 @@ class AgentHandler:
           "brief", "type_prior", "type_prior_acc", "type_prior_coverage", "hold_timeouts",
           "brief_questions", "brief_unknown_rate", "brief_failed_queries",
           "message_encoding", "message_bits_attempted", "avg_message_bits_attempted", "message_bits_sent",
-          "avg_message_bits_sent", "llm_fixes", "recalls_refused"]
+          "avg_message_bits_sent", "llm_fixes", "recalls_refused",
+          "battery_range_m", "battery_drain", "recharge_rounds", "recharges", "drones_lost", "lost_rounds",
+          "min_battery_m", "deadlines", "deadlines_missed", "deadline_late_rounds", "deadline_list"]
         
 
         target_types = self.environment.get_target_amounts()
@@ -986,6 +1103,15 @@ class AgentHandler:
             self._avg_message_bits("sent"),
             llm_fixes_label() if PLANNER_MODE == "llm" else "",
             sum(a.recalls_refused for a in self.agents),
+            BATTERY_RANGE_M or "",
+            BATTERY_DRAIN if BATTERY_RANGE_M else "",
+            BATTERY_RECHARGE_ROUNDS if BATTERY_RANGE_M else "",
+            sum(a.recharges for a in self.agents),
+            sum(a.lost for a in self.agents),
+            "|".join(str(a.lost_round) for a in self.agents if a.lost),
+            f"{min(a.min_battery_m for a in self.agents):.0f}" if BATTERY_RANGE_M else "",
+            *self._deadline_stats(),
+            "|".join(f"{i}:{d}" for i, d in self.deadlines.items()),
         ]
 
         append_summary_row(self.summary_log_path, header, row)
@@ -1026,6 +1152,9 @@ class AgentHandler:
         if self.sim_start is None:
             self.sim_start = time.perf_counter()
 
+        for agent in self.agents:
+            self._charge(agent)
+
         # Decide who should or should not reason this round
         self.teammate_views = {i: self._observe_teammate_targets(i) for i in range(self.num_agents) if not self.agents[i].inaction}
         if uses_hybrid_pipeline() and self.scenario == 1:
@@ -1051,10 +1180,17 @@ class AgentHandler:
         self._record_assignment_stats()
 
         for agent in self.agents:
+            if agent.lost:
+                continue
             self.update_velocity(agent)
+            before = list(agent.location)
             agent.step()
+            self._drain_battery(agent, geo.point_distance(before, agent.location))
 
-        self.environment.check_visits(self.agents)
+        self.environment.check_visits([a for a in self.agents if not a.lost])
+        for i, t in enumerate(self.environment.target_locations):
+            if t.cleared and i not in self.completed_round:
+                self.completed_round[i] = self.num_rounds + 1
         self.log_round()
         self.num_rounds += 1
         self.sim_end = time.perf_counter()
@@ -1352,6 +1488,10 @@ class AgentHandler:
             else:
                 agent.target_index = "Home"
                 agent.inaction = True
+        elif action == "RECHARGE" and BATTERY_RANGE_M:
+            if agent.target_index != "Recharge":
+                agent.recharges += 1
+            agent.target_index = "Recharge"
         elif action.startswith("FLY "):
             try:
                 index = int(action.removeprefix("FLY "))
@@ -1425,6 +1565,8 @@ class AgentHandler:
                     update_message += f"You are **agent {agent_index}**; your teammates are agents {mates}.\n"
                 if SHOW_OWN_LOCATION:
                     update_message += f"YOUR LOCATION: X={agent.location[0]:.1f}m, Y={agent.location[1]:.1f}m\n"
+                update_message += f"ROUND: {self.num_rounds}\n" if self.deadlines else ""
+                update_message += self._battery_text(agent)
 
                 # Which teammates can see each other
                 views = self.teammate_views.get(agent_index) or self._observe_teammate_targets(agent_index)
@@ -1498,14 +1640,19 @@ class AgentHandler:
 
                             elif not (target.target_type == TargetType.SEQUENTIAL and agent_index in target.visitors):
                                 available += 1
-                                update_message += f"Target {idx} ({self._type_text(target, agent_index)}): INCOMPLETE"
+                                update_message += (f"Target {idx} ({self._type_text(target, agent_index)}): INCOMPLETE"
+                                                   + self._deadline_text(idx))
                                 if PLANNER_MODE == "llm" and LLM_CLAIM_TAGS and claims.get(idx):
                                     update_message += " <- " + "; ".join(self._claim_text(*c) for c in claims[idx])
                                 update_message += "\n"
                                 if SHOW_TARGET_COORDS:
                                     distance = geo.point_distance(agent.location, target.get_location())
+                                    trip = ""
+                                    if BATTERY_RANGE_M:
+                                        trip = (f", there and then home uses "
+                                                f"{distance + geo.point_distance(target.get_location(), HOME):,.0f} m")
                                     update_message += (f"    Location: X={target.north_m:.1f}m, Y={target.east_m:.1f}m, "
-                                                       f"{distance:.0f} meters away\n")
+                                                       f"{distance:.0f} meters away{trip}\n")
                             elif LLM_SHOW_VISITED_OPEN and PLANNER_MODE == "llm":
                                 left = target.required_drones - len(target.visitors)
                                 update_message += (f"Target {idx} (Sequential): INCOMPLETE, but you have already visited it; "
@@ -1560,6 +1707,8 @@ class AgentHandler:
         idx = agent.target_index
         if agent.target_index == "Home":
             return "RECALL"
+        if agent.target_index == "Recharge":
+            return "RECHARGE"
         if not (isinstance(idx, int) and idx >= 0):
             return "IDLE"
         t = targets[idx]
@@ -1652,7 +1801,7 @@ class AgentHandler:
     # Decide whether or not the agent should reason this round
     def should_prompt(self, agent) -> bool:
         # Recalled/inactive agents are never prompted
-        if agent.inaction or agent.target_index == "Home":
+        if agent.inaction or agent.target_index in ("Home", "Recharge"):
             return False
 
         # The agent is doing nothing: never assigned (-1) or chose IDLE (None)
@@ -1761,6 +1910,11 @@ class AgentHandler:
             "round": self.num_rounds,
             "my_target": agent.last_target,
             "brief": getattr(self.environment, "brief", ""),
+            "battery_m": agent.battery_m,
+            "battery_full_m": BATTERY_RANGE_M,
+            "recharge_rounds": BATTERY_RECHARGE_ROUNDS,
+            "battery_drain": BATTERY_DRAIN,
+            "deadlines": self.deadlines,
         }
 
 

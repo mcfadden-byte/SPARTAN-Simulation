@@ -14,6 +14,15 @@ live at the primitive level: an action enters a plan only if its preconditions h
 by the actions before it, including the time-horizon check "enough time remains to fly home afterwards"
 (the analogue of the paper's battery reserve for the flight home).
 
+Mission constraints (all optional; the scene says which are in force):
+  * battery     every flight leg draws energy (measured in rounds of flight); a leg is allowed only if enough
+                energy remains afterwards to fly home. mission(rem) may refine into recharge, mission(rem): fly
+                home, charge, continue. It is offered only once some remaining target is out of reach on the
+                current charge, which keeps the search small.
+  * deadlines   finishing the service action at t after its deadline adds deadline_weight x (rounds late) to the
+                plan's cost, so the planner serves deadline tasks first when that costs little, and never gives up on
+                a task whose deadline has passed.
+
 The blanks of the tree are filled from outside (see hybrid_planner.py):
   * which targets are open        teammates' claims set options aside (a covered target is not in `mission`)
   * which method serves a Joint   a believed partner at the target selects `join`, otherwise `hold`
@@ -33,7 +42,9 @@ from htn_planner import (
     _BudgetedPlanner,
 )
 
-State = namedtuple("State", "pos cost")   # pos: "cur" | target index | "home"; cost: rounds elapsed
+# pos: "cur" | target index | "home"; cost: the objective (rounds elapsed + deadline penalties);
+# time: rounds elapsed; energy: battery left, in rounds of flight (math.inf with no battery constraint)
+State = namedtuple("State", "pos cost time energy")
 
 
 # ---------------------------------------------------------------------------
@@ -91,9 +102,12 @@ class HTNSolver:
         if state.cost + self.heuristic(state, tasks) >= self._best_cost:
             return
         key = (state.pos, tasks)
-        if self._memo.get(key, math.inf) <= state.cost:
-            return                          # reached this exact situation at least as cheaply before
-        self._memo[key] = state.cost
+        seen = self._memo.setdefault(key, [])
+        for c, t, e in seen:                # reached this situation before, at least as cheaply, early and charged
+            if c <= state.cost and t <= state.time and e >= state.energy:
+                return
+        seen[:] = [x for x in seen if not (state.cost <= x[0] and state.time <= x[1] and state.energy >= x[2])]
+        seen.append((state.cost, state.time, state.energy))
 
         task, rest = tasks[0], tasks[1:]
         name, args = task[0], task[1:]
@@ -161,9 +175,16 @@ def render_tree(node, depth=0):
 # ---------------------------------------------------------------------------
 # The drone's task tree
 # ---------------------------------------------------------------------------
-def build_domain(open_targets, kind, partner_at, visited_by_me, dist, hold_cost, horizon):
+def build_domain(open_targets, kind, partner_at, visited_by_me, dist, hold_cost, horizon,
+                 battery_full=math.inf, recharge_rounds=0.0, airtime_drain=False,
+                 deadlines=None, now=0, deadline_weight=0.0):
     """kind: target -> 1, 2, 3 or None (unknown). partner_at: targets a teammate is believed to be at.
-    dist(a, b): travel time in rounds between "cur", "home" and target indices."""
+    dist(a, b): travel time in rounds between "cur", "home" and target indices.
+    battery_full: a full charge in rounds of flight (inf = no battery constraint). recharge_rounds: rounds to charge
+    from empty to full (charging time is proportional to the energy put back). airtime_drain: hovering at a target
+    drains the battery as fast as flying. deadlines: target -> round by which it should be complete; now: the
+    current round."""
+    deadlines = deadlines or {}
 
     # -- compound task: mission(rem) ------------------------------------------------------------
     def finish(state, rem):
@@ -173,6 +194,11 @@ def build_domain(open_targets, kind, partner_at, visited_by_me, dist, hold_cost,
     def next_target(state, rem):            # one alternative per target, nearest first
         for t in sorted(rem, key=lambda t: (dist(state.pos, t), t)):
             yield [("serve", t), ("mission", rem - {t})]
+
+    def recharge_first(state, rem):         # fly home and charge, then carry on
+        if (rem and state.pos != "home" and state.energy < battery_full
+                and any(state.energy - dist(state.pos, t) < dist(t, "home") for t in rem)):
+            yield [("recharge",), ("mission", rem)]
 
     # -- compound task: serve(t), refined according to what is known about t -----------------------
     def serve_exclusive(state, t):
@@ -198,6 +224,7 @@ def build_domain(open_targets, kind, partner_at, visited_by_me, dist, hold_cost,
     methods = [
         Method("mission", "finish", finish),
         Method("mission", "next_target", next_target),
+        Method("mission", "recharge_first", recharge_first),
         Method("serve", "serve_exclusive", serve_exclusive),
         Method("serve", "serve_joint_with_partner", serve_joint_with_partner),
         Method("serve", "serve_joint_hold", serve_joint_hold),
@@ -207,19 +234,43 @@ def build_domain(open_targets, kind, partner_at, visited_by_me, dist, hold_cost,
 
     # -- primitive actions, with their constraints ------------------------------------------------
     def fly_to(state, t):
-        cost = state.cost + dist(state.pos, t)
-        if cost + dist(t, "home") > horizon:            # must still be able to fly home afterwards
+        d = dist(state.pos, t)
+        time_, energy = state.time + d, state.energy - d
+        if time_ + dist(t, "home") > horizon:           # must still be able to fly home afterwards
             return None
-        return State(t, cost)
+        if energy < dist(t, "home"):                    # battery reserve for the flight home
+            return None
+        return State(t, state.cost + d, time_, energy)
 
     def at_target(c):
         def op(state, t):
-            return State(state.pos, state.cost + c) if state.pos == t else None
+            if state.pos != t:
+                return None
+            time_ = state.time + c
+            energy = state.energy - c if airtime_drain else state.energy
+            if energy < dist(t, "home"):
+                return None
+            late = max(0.0, now + time_ - deadlines[t]) if t in deadlines else 0.0
+            return State(t, state.cost + c + deadline_weight * late, time_, energy)
         return op
 
     def return_home(state):
-        cost = state.cost + dist(state.pos, "home")
-        return State("home", cost) if cost <= horizon else None
+        d = dist(state.pos, "home")
+        time_ = state.time + d
+        if time_ > horizon or state.energy < d:
+            return None
+        return State("home", state.cost + d, time_, state.energy - d)
+
+    def recharge(state):
+        d = dist(state.pos, "home")
+        left = state.energy - d
+        if left < 0:
+            return None
+        charge = recharge_rounds * (battery_full - left) / battery_full
+        time_ = state.time + d + charge
+        if time_ > horizon:
+            return None
+        return State("home", state.cost + d + charge, time_, battery_full)
 
     operators = {
         "fly_to": fly_to,
@@ -229,6 +280,7 @@ def build_domain(open_targets, kind, partner_at, visited_by_me, dist, hold_cost,
         "visit": at_target(1.0),
         "scout": at_target(1.0),
         "return_home": return_home,
+        "recharge": recharge,
     }
 
     # Admissible bound: each pending target costs at least its cheapest incoming flight plus one service step
@@ -252,8 +304,9 @@ class HierarchicalHTNPlanner(_BudgetedPlanner):
     """Plans a route over every target this drone believes still needs someone by decomposing
     mission -> serve(t) -> primitives, then returns the first leg. Replans each time the drone is prompted."""
 
-    def __init__(self, time_budget_seconds, home=(0, 0, 0), horizon_rounds=None, hold_cost=1.0):
+    def __init__(self, time_budget_seconds, home=(0, 0, 0), horizon_rounds=None, hold_cost=1.0, deadline_weight=5.0):
         super().__init__(time_budget_seconds)
+        self.deadline_weight = deadline_weight   # cost of finishing a task one round after its deadline, in rounds
         self.home = tuple(home)
         self.horizon_rounds = horizon_rounds      # total rounds available; None disables the time constraint
         self.hold_cost = hold_cost
@@ -262,8 +315,9 @@ class HierarchicalHTNPlanner(_BudgetedPlanner):
         self.expanded = 0                         # search nodes expanded by the most recent plan
 
     def plan(self, agent_index, num_agents, targets, scene):
-        # scene: location, velocity, teammate_targets, type_known (optionally round, need_override)
-        # Returns ("RECALL", None) | ("IDLE", None) | ("FLY", target_index)
+        # scene: location, velocity, teammate_targets, type_known (optionally round, need_override, and the
+        # constraints battery_m, battery_full_m, recharge_rounds, battery_drain, deadlines)
+        # Returns ("RECALL", None) | ("IDLE", None) | ("FLY", target_index) | ("RECHARGE", None)
         self._start_round()
         self.last_tree, self.last_plan = "", []
 
@@ -294,10 +348,15 @@ class HierarchicalHTNPlanner(_BudgetedPlanner):
             if claims[i] >= need:
                 continue
             open_targets.append(i)
+        pos = {"cur": tuple(scene["location"]), "home": self.home}
         if not open_targets:
+            # Idling in the air costs a round of charge under airtime drain: go home while that is still possible
+            if (scene.get("battery_full_m") and scene.get("battery_drain") == "airtime"
+                    and scene["battery_m"] - scene["velocity"] < math.dist(pos["cur"], self.home)
+                    and math.dist(pos["cur"], self.home) >= 1):
+                return "RECHARGE", None
             return "IDLE", None
 
-        pos = {"cur": tuple(scene["location"]), "home": self.home}
         pos.update({i: targets[i].get_location() for i in open_targets})
         speed = scene["velocity"]
 
@@ -308,12 +367,22 @@ class HierarchicalHTNPlanner(_BudgetedPlanner):
         if self.horizon_rounds is not None:
             horizon = max(0.0, self.horizon_rounds - scene.get("round", 0))
 
+        energy, full = math.inf, math.inf
+        if scene.get("battery_full_m"):
+            energy, full = scene["battery_m"] / speed, scene["battery_full_m"] / speed
+            if energy < dist("cur", "home"):            # cannot happen if every plan kept its reserve; go home now
+                return "RECHARGE", None
+        deadlines = {i: d for i, d in (scene.get("deadlines") or {}).items() if i in pos}
+
         methods, operators, heuristic = build_domain(
-            open_targets, kind, set(predicted.values()), visited_by_me, dist, self.hold_cost, horizon)
+            open_targets, kind, set(predicted.values()), visited_by_me, dist, self.hold_cost, horizon,
+            battery_full=full, recharge_rounds=scene.get("recharge_rounds", 0.0),
+            airtime_drain=scene.get("battery_drain") == "airtime",
+            deadlines=deadlines, now=scene.get("round", 0), deadline_weight=self.deadline_weight)
         solver = HTNSolver(methods, operators, heuristic, check_budget=self._remaining)
         root = ("mission", frozenset(open_targets))
         try:
-            result = solver.solve(State("cur", 0.0), [root])
+            result = solver.solve(State("cur", 0.0, 0.0, energy), [root])
         finally:
             self.expanded = solver.expanded
         if result is None:
@@ -322,5 +391,7 @@ class HierarchicalHTNPlanner(_BudgetedPlanner):
 
         self.last_tree = "\n".join(render_tree(build_tree(root, steps)))
         self.last_plan = [_label(s[1]) for s in steps if s[0] == "P"]
-        first = next(s[1] for s in steps if s[0] == "P")       # from "cur" only fly_to is applicable
+        first = next(s[1] for s in steps if s[0] == "P")       # from "cur": fly_to, or recharge
+        if first[0] == "recharge":
+            return "RECHARGE", None
         return "FLY", first[1]
