@@ -5,7 +5,12 @@
 #   bash run_experiment.sh full         100 missions at q = 0, 0.2, 0.4, 0.6, 0.8, 1
 #   bash run_experiment.sh nollm-full   only the two planners that need no LLM (no GPU); nollm-pilot likewise
 #
-# Settings (environment variables): PARALLEL (missions at once), OUTAGE_ROUNDS, BRIEF, METHODS, RESULTS.
+# COMPLETIONS decides how a UAV finds out that a task is complete:
+#   instant   every UAV knows at once, even with no communication (default; how the earlier results were made)
+#   learned   only by being there or from a teammate's message
+#   e.g.  COMPLETIONS=learned bash run_experiment.sh pilot      Each setting gets its own results folder.
+#
+# Other settings (environment variables): PARALLEL (missions at once), OUTAGE_ROUNDS, BRIEF, METHODS, RESULTS.
 # Safe to stop and restart: missions already in the results are skipped, so running the same command again after a
 # server crash runs only what is missing.
 set -u
@@ -13,6 +18,7 @@ MODE=${1:-pilot}
 PARALLEL=${PARALLEL:-20}
 OUTAGE_ROUNDS=${OUTAGE_ROUNDS:-20}
 BRIEF=${BRIEF:-sites}
+COMPLETIONS=${COMPLETIONS:-instant}
 METHODS=${METHODS:-"htn htn_oracle llm spartan spartan_pre spartan_during"}
 SEEDS=seeds_100.txt
 case "$MODE" in
@@ -23,7 +29,7 @@ case "$MODE" in
   full)  QS="0.0 0.2 0.4 0.6 0.8 1.0"; RUNS=100 ;;
   *) echo "usage: bash run_experiment.sh pilot|full|nollm-pilot|nollm-full"; exit 2 ;;
 esac
-RESULTS=${RESULTS:-results/bursty_$MODE}
+RESULTS=${RESULTS:-results/bursty_${MODE}_$COMPLETIONS}
 export LOG_DIR=$RESULTS
 mkdir -p "$RESULTS"
 URL=${LLM_BASE_URL:-http://localhost:8000/v1}
@@ -49,7 +55,7 @@ for q in $QS; do
     fi
     echo "== $m q=$q: $n missions"
     # --parallel must stay above 1: that selects the headless batch mode
-    python3 main.py $flags --channel bursty --outage-rounds "$OUTAGE_ROUNDS" --comms-quality "$q" --brief "$BRIEF" \
+    python3 main.py $flags --channel bursty --outage-rounds "$OUTAGE_ROUNDS" --comms-quality "$q" --brief "$BRIEF" --completion-knowledge "$COMPLETIONS" \
       --seed-file "$todo" --parallel "$PARALLEL" 2>&1 | tail -n 4
     left=$(python3 analyze_results.py --remaining "$m" "$q" "$RUNS" "$SEEDS" "$RESULTS/summary_log.csv" "$todo")
     [ "$left" -eq 0 ] && rm -f "$todo" || echo "   $left missions did not finish"

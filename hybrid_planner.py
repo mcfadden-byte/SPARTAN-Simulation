@@ -84,6 +84,8 @@ class HybridConfig:
     cover_commit: bool = True         # in-flight coverage questions: only asked when there is some evidence about a
                                       # silent teammate, which the prompt lists, and answered yes or no. False: the
                                       # earlier question, which also allowed "unknown" and listed no evidence
+    completion_learned: bool = False  # drones only know a target is complete from being there or from a message: messages
+                                      # list the completed targets, and the coverage prompt says so
     brief_worksheet: bool = True      # launch brief read: the reply's "reason" field is used to list the sites at each
                                       # end the brief names before answering (written working, not thinking mode)
 
@@ -98,7 +100,7 @@ class HybridConfig:
         return (f"llm={int(self.use_llm)},msg={int(self.use_messages)},types={int(self.share_types)},"
                 f"ttl={self.belief_ttl},mttl={self.memory_ttl},stale={self.stale_fallback},frame={self.framing},"
                 f"slots={self.slot_rule},prior={self.brief_mode},hold={self.hold_timeout}/{self.hold_cooldown},sheet={int(self.brief_worksheet)},enc={self.encoding},"
-                f"stages={self.stages},commit={int(self.cover_commit)}"
+                f"stages={self.stages},commit={int(self.cover_commit)},learn={int(self.completion_learned)}"
                 f"{'' if self.message_max_chars is None else f',fit={self.message_max_chars}'}")
 
 
@@ -110,6 +112,7 @@ class Decoded:
     has_claim: bool
     claim: int | None                 # target index; None means the sender said it is idle
     types: dict                       # target index -> TargetType
+    done: frozenset = frozenset()     # targets the sender knows are complete
 
 
 class Codebook:
@@ -123,12 +126,15 @@ class Codebook:
           list:  c bits count (c = ceil(log2(n_targets + 1))), then per finding w bits index + 2 bits type
           map:   2 bits per target, in index order
         type codes: 00 not reported, 01 Exclusive, 10 Joint, 11 Sequential
+        With completion knowledge "learned", the targets the sender knows are complete follow:
+          1 bit    layout: 0 = list (c bits count, then w bits per target), 1 = map (1 bit per target)
       Both ends know n_targets from the shared target list, so no lengths or separators are sent.
       Example with 15 targets: claim(3) + Joint at 1 = 2+4+1+4+(4+2) = 17 bits.
     "text": the earlier plain-text form "claim(3);type(1,Joint)", 8 bits per character.
     """
     _CLAIM = re.compile(r"claim\((\d+)\)")
     _TYPE = re.compile(r"type\((\d+),\s*(Exclusive|Joint|Sequential)\)")
+    _DONE = re.compile(r"done\((\d+(?:,\d+)*)\)")
     _KIND_BITS = {None: "00", "FLY": "01", "IDLE": "10", "RECALL": "11"}
     _TYPE_BITS = {TargetType.EXCLUSIVE: "01", TargetType.JOINT: "10", TargetType.SEQUENTIAL: "11"}
     _BITS_TYPE = {v: k for k, v in _TYPE_BITS.items()}
@@ -154,11 +160,18 @@ class Codebook:
         return sorted(findings.items(), key=lambda item: (-REQUIRED_DRONES[item[1]], item[0]))
 
     @classmethod
-    def encode(cls, kind, target, findings, n_targets=None, max_bits=None, encoding="binary"):
+    def encode(cls, kind, target, findings, n_targets=None, max_bits=None, encoding="binary", done=None):
         """The claim always goes in. Findings follow, most informative first; with max_bits only the findings that
-        still fit are sent."""
+        still fit are sent. done: targets known to be complete, or None to leave that part out of the format."""
         if encoding == "text":
-            return cls._encode_text(kind, target, findings, None if max_bits is None else max_bits // 8)
+            tail = f"done({','.join(map(str, sorted(done)))})" if done else ""
+            room = None if max_bits is None else max_bits // 8 - (len(tail) + 1 if tail else 0)
+            text = cls._encode_text(kind, target, findings, room)
+            return ";".join(x for x in (text, tail) if x)
+        if done is not None:
+            tail = cls._done(done, n_targets)
+            return cls.encode(kind, target, findings, n_targets,
+                              None if max_bits is None else max_bits - len(tail)) + tail
         n = n_targets if n_targets else max([target if kind == "FLY" else 0, *findings]) + 1
         w = cls._width(n)
         head = cls._KIND_BITS.get(kind, "00") + (format(target, f"0{w}b") if kind == "FLY" else "")
@@ -169,6 +182,13 @@ class Codebook:
                 continue
             chosen = trial
         return head + cls._findings(dict(chosen), n)
+
+    @classmethod
+    def _done(cls, done, n):
+        w, c = cls._width(n), max(1, n.bit_length())
+        listed = "0" + format(len(done), f"0{c}b") + "".join(format(i, f"0{w}b") for i in sorted(done))
+        mapped = "1" + "".join("1" if i in done else "0" for i in range(n))
+        return listed if len(listed) <= len(mapped) else mapped
 
     @classmethod
     def _findings_len(cls, k, n):
@@ -199,7 +219,7 @@ class Codebook:
             pos += k
             return bits[pos - k:pos]
 
-        has_claim, claim, types = False, None, {}
+        has_claim, claim, types, done = False, None, {}, set()
         try:
             kind = take(2)
             if kind == "01":
@@ -218,9 +238,19 @@ class Codebook:
                     k = cls._BITS_TYPE.get(take(2))
                     if k is not None:
                         types[i] = k
+            if pos < len(bits):
+                if take(1) == "0":
+                    for _ in range(int(take(c), 2)):
+                        i = int(take(w), 2)
+                        if i < n:
+                            done.add(i)
+                else:
+                    for i in range(n):
+                        if take(1) == "1":
+                            done.add(i)
         except ValueError:
             pass
-        return Decoded(has_claim, claim, types)
+        return Decoded(has_claim, claim, types, frozenset(done))
 
     @classmethod
     def describe(cls, text, n_targets=None):
@@ -231,6 +261,8 @@ class Codebook:
         kind = text[:2]
         tokens = [f"claim({d.claim})" if kind == "01" else {"10": "idle", "11": "recall"}.get(kind, "")]
         tokens += [f"type({i},{k.value})" for i, k in cls._order(d.types)]
+        if d.done:
+            tokens.append(f"done({','.join(map(str, sorted(d.done)))})")
         return ";".join(t for t in tokens if t)
 
     # -- the earlier plain-text encoding ---------------------------------------
@@ -252,7 +284,7 @@ class Codebook:
 
     @classmethod
     def _decode_text(cls, text):
-        has_claim, claim, types = False, None, {}
+        has_claim, claim, types, done = False, None, {}, set()
         for token in str(text).split(";"):
             token = token.strip()
             m = cls._CLAIM.fullmatch(token)
@@ -265,7 +297,10 @@ class Codebook:
             m = cls._TYPE.fullmatch(token)
             if m:
                 types[int(m.group(1))] = TargetType(m.group(2))
-        return Decoded(has_claim, claim, types)
+            m = cls._DONE.fullmatch(token)
+            if m:
+                done |= {int(i) for i in m.group(1).split(",")}
+        return Decoded(has_claim, claim, types, frozenset(done))
 
 
 # ---------------------------------------------------------------------------
@@ -346,6 +381,12 @@ First use "reason" to say, in a sentence or two, where each silent teammate most
 Reply with a single JSON object and nothing else:
 {"reason": "<where each silent teammate most likely is>", "answers": {"<question id>": "<yes or no>"}}
 Answer every question listed.
+"""
+
+
+# Added to COVER_SYSTEM_PROMPT when drones have to learn of completions
+COVER_LEARNED_NOTE = """
+Important: you only know a target is complete if you were there or were told. A teammate may have finished a target listed as open without you hearing of it. Answer "yes" for such a target too: nothing is left to do there. A silent teammate that has had time to reach a target needing one drone has probably completed it and moved on.
 """
 
 
@@ -923,14 +964,16 @@ class HybridPlanner:
             when = self.completed_seen.get(lk.target, (rnd, False))[0]
             near = sorted((math.dist(t.get_location(), u.get_location()), i) for i, u in enumerate(targets)
                           if not u.cleared)[:3]
-            text += f", which was completed around round {when}, so it has moved on"
+            text += (f", which you learned is complete in round {when}, so it has moved on" if self.cfg.completion_learned
+                     else f", which was completed around round {when}, so it has moved on")
             if near:
                 text += "; open targets nearest to there: " + ", ".join(
                     f"{i} ({d / speed:.0f} rounds away)" for d, i in near)
         else:
-            text += f", which is still open; it has been on that target for at least {flown} rounds"
-            text += (f" (no point in the area is more than {self._longest_flight(targets, speed)} rounds from another, "
-                     "so it has probably arrived and is waiting)" if flown >= self._longest_flight(targets, speed) else "")
+            text += (", which you have not heard is complete" if self.cfg.completion_learned else ", which is still open")
+            text += f"; it has been on that target for at least {flown} rounds"
+            text += (f" (no point in the area is more than {self._longest_flight(targets, speed)} rounds from another, " + ("so it has probably arrived)" if self.cfg.completion_learned
+                        else "so it has probably arrived and is waiting)") if flown >= self._longest_flight(targets, speed) else "")
         return text
 
     @staticmethod
@@ -960,10 +1003,11 @@ class HybridPlanner:
             lines.append(f"  Agent {j}: {self._teammate_evidence(j, targets, rnd, speed, plans)}")
         done = sorted((r, i) for i, (r, mine) in self.completed_seen.items() if not mine)
         if done:
-            lines.append("\nTARGETS COMPLETED BY TEAMMATES (latest last): "
+            lines.append(("\nCOMPLETED TARGETS YOU WERE TOLD OF, with the round you learned it: " if self.cfg.completion_learned
+                          else "\nTARGETS COMPLETED BY TEAMMATES (latest last): ")
                          + ", ".join(f"{i} (round {r})" for r, i in done[-6:]))
         heading = Counter(self.beliefs[j].target for j in heard if self.beliefs[j].target is not None)
-        lines.append("\nOPEN TARGETS:")
+        lines.append("\nTARGETS NOT KNOWN TO BE COMPLETE:" if self.cfg.completion_learned else "\nOPEN TARGETS:")
         for i, t in enumerate(targets):
             if t.cleared:
                 continue
@@ -975,8 +1019,8 @@ class HybridPlanner:
         lines.append("\nQUESTIONS (answer every one yes or no):")
         for _, i in questions:
             short = self.need_of(i, targets, known) - heading[i]
-            lines.append(f"  cover_{i}: are {'at least ' if short > 1 else ''}{short} of your silent teammates now heading to "
-                         f"or waiting at target {i}?")
+            lines.append(f"  cover_{i}: {'are at least' if short > 1 else 'is at least'} {short} of your silent teammates now heading to "
+                         f"or waiting at target {i}{', or is it already complete' if self.cfg.completion_learned else ''}?")
         return "\n".join(lines)
 
     def _node_prompt(self, targets, scene, questions, rnd):
@@ -1078,7 +1122,8 @@ class HybridPlanner:
             system, user = self._brief_prompts(targets, scene, questions)
             self.launch_prompt = (system, user)     # kept so the caller can print the launch read once
         elif self.cfg.cover_commit and all(kind == "cover" for kind, _ in questions):
-            system, user = COVER_SYSTEM_PROMPT, self._cover_prompt(targets, scene, questions, self.silent(), rnd)
+            system = COVER_SYSTEM_PROMPT + (COVER_LEARNED_NOTE if self.cfg.completion_learned else "")
+            user = self._cover_prompt(targets, scene, questions, self.silent(), rnd)
         else:
             system, user = NODE_SYSTEM_PROMPT, self._node_prompt(targets, scene, questions, rnd)
         reply = ask_llm(system, user, "answers", [f"{kind}_{i}" for kind, i in questions])
@@ -1227,4 +1272,5 @@ class HybridPlanner:
         max_bits = None if self.cfg.message_max_chars is None else 8 * self.cfg.message_max_chars
         if kind == "RECHARGE":                  # to teammates a recharging drone is simply not claiming a target
             kind, target = "IDLE", None
-        return Codebook.encode(kind, target, findings, len(targets), max_bits, self.cfg.encoding)
+        done = {i for i, t in enumerate(targets) if t.cleared} if self.cfg.completion_learned else None
+        return Codebook.encode(kind, target, findings, len(targets), max_bits, self.cfg.encoding, done)

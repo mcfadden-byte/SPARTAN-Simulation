@@ -528,6 +528,9 @@ def parse_args():
                              "of contact for whole stretches and connected a share --comms-quality of the time")
     parser.add_argument("--outage-rounds", type=float, default=None,
                         help="bursty channel: mean length of an outage in rounds (OUTAGE_ROUNDS)")
+    parser.add_argument("--completion-knowledge", choices=["instant", "learned"], default=None,
+                        help="instant = every drone knows at once when a target is complete, even without communication; "
+                             "learned = only by being there or from a message (COMPLETION_KNOWLEDGE)")
     parser.add_argument("--llm-stages", choices=["both", "pre", "during"], default=None,
                         help="hybrid: which LLM stages run. pre = only the brief read at launch; during = only the "
                              "in-flight coverage questions, without the brief (HYBRID_LLM_STAGES)")
@@ -689,6 +692,8 @@ def apply_agent_settings(args):
         if args.outage_rounds < 1:
             sys.exit("--outage-rounds must be at least 1")
         agent_mod.OUTAGE_ROUNDS = args.outage_rounds
+    if args.completion_knowledge is not None:
+        agent_mod.COMPLETION_KNOWLEDGE = args.completion_knowledge
     if args.llm_stages is not None:
         agent_mod.HYBRID_LLM_STAGES = args.llm_stages
     if args.cover_commit is not None:
@@ -726,7 +731,8 @@ def apply_agent_settings(args):
     if Environment.BRIEF != "off" and agent_mod.TARGET_TYPE_VISIBILITY == "all":
         print("NOTE: with type visibility 'all' every type is already known, so the mission brief changes nothing.")
     print(f"Method: {agent_mod.method_label()} | channel={agent_mod.CHANNEL}"
-          + (f", mean outage {agent_mod.OUTAGE_ROUNDS:g} rounds" if agent_mod.CHANNEL == "bursty" else ""))
+          + (f", mean outage {agent_mod.OUTAGE_ROUNDS:g} rounds" if agent_mod.CHANNEL == "bursty" else "")
+          + f" | completed targets: {agent_mod.COMPLETION_KNOWLEDGE}")
     print(f"Settings: planner={agent_mod.PLANNER_MODE}, htn_backend={agent_mod.HTN_BACKEND}, "
           f"llm_framing={agent_mod.HYBRID_LLM_FRAMING}, "
           f"comms_quality={DRONE_OVERRIDES.get('comms_quality', DroneParams().comms_quality)}")

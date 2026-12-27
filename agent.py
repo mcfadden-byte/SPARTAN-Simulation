@@ -89,6 +89,12 @@ CHANNEL = "iid"               # how communication fails, with comms_quality = q:
                               #             average and is connected a share q of the time (Gilbert-Elliott). While it is
                               #             out it neither sends nor receives, so repeating does not help.
 OUTAGE_ROUNDS = 20            # bursty: mean length of an outage, in rounds
+COMPLETION_KNOWLEDGE = "instant"   # how a drone finds out that a target is complete:
+                              #   "instant"  every drone knows at once, even with no communication (earlier behavior)
+                              #   "learned"  only by being at the target, or from a message. Messages then list the
+                              #              completed targets the sender knows of, and drones may fly to finished ones.
+RECALL_REPEAT_ROUNDS = 5      # learned: a drone that has gone home repeats its last message this often, so teammates that
+                              # missed it can still learn what is complete
 MESSAGE_OVERFLOW = "truncate"  # an over-limit message is cut to the limit ("truncate") or never delivered ("drop")
 HYBRID_FIT_MESSAGES = True     # hybrid/htn: leave type(T,K) findings out so the message fits the limit, instead of overflowing
 MESSAGE_ENCODING = "binary"    # hybrid/htn codebook messages: "binary" (claim + types as a bit string, one bit per
@@ -178,7 +184,8 @@ DEADLINE_WEIGHT = 5.0          # HTN/hybrid: plan cost of finishing a task one r
 #   "own_visit"  a drone only learns a type by visiting that target itself
 TARGET_TYPE_VISIBILITY = "own_visit"
 
-# Whether or not agents can infer each other's directions
+# Whether or not agents can infer each other's directions. False: drones never see each other, so everything a drone
+# knows about a teammate (its target, its visits, that it went home or was lost) comes from messages.
 OBSERVATION = False
 
 # ---------------------------------------------------------------------------
@@ -300,7 +307,25 @@ def llm_text_limit():
     """Longest message text the LLM agent may write (the claim tag is added in front of it)."""
     if MESSAGE_MAX_CHARS is None:
         return 200
-    return max(20, MESSAGE_MAX_CHARS - LLM_TAG_ROOM) if LLM_CLAIM_TAGS and LLM_FIT_MESSAGES else MESSAGE_MAX_CHARS
+    room = LLM_TAG_ROOM + (15 if COMPLETION_KNOWLEDGE == "learned" else 0)      # the tag also lists completed targets
+    return max(20, MESSAGE_MAX_CHARS - room) if LLM_CLAIM_TAGS and LLM_FIT_MESSAGES else MESSAGE_MAX_CHARS
+
+
+class TargetView:
+    """A target as one drone knows it (COMPLETION_KNOWLEDGE "learned"): `cleared` says whether that drone knows it is
+    complete; everything else is the target's own."""
+
+    def __init__(self, target, index, known_done):
+        self._target, self._index, self._known_done = target, index, known_done
+
+    @property
+    def cleared(self):
+        return self._index in self._known_done
+
+    visited = cleared
+
+    def __getattr__(self, name):
+        return getattr(self._target, name)
 
 
 class OutageChannel:
@@ -591,6 +616,7 @@ class Agent:
             probe_budget_s=NODE_PROBE_BUDGET_S,
             stages=HYBRID_LLM_STAGES,
             cover_commit=HYBRID_COVER_COMMIT,
+            completion_learned=COMPLETION_KNOWLEDGE == "learned",
             hold_timeout=HOLD_TIMEOUT_ROUNDS,
             hold_cooldown=HOLD_COOLDOWN_ROUNDS,
             brief_worksheet=BRIEF_WORKSHEET,
@@ -616,6 +642,8 @@ class Agent:
         self.message_round = None        # round the displayed message was sent (LLM_MESSAGE_AGE)
         self.recalls_refused = 0         # RECALLs refused while targets were incomplete (LLM_RECALL_RULE)
         self.recall_refused_round = None
+        self.gone_home = set()           # teammates this drone has been told have gone home for good
+        self.known_done = set()          # targets this drone knows are complete (COMPLETION_KNOWLEDGE "learned")
         self.inbox = {}                  # bursty channel: teammate -> (text, round sent) last received from it
         self.message_text = None         # bursty channel: this drone's latest message, delivered or not
         self.messages_connected = 0      # messages sent while this drone was in contact
@@ -818,7 +846,7 @@ class AgentHandler:
             1: """
                 MISSION REQUIREMENTS:
                     1. There is a series of locations that you will be given.
-                    2. You will have a series of teammates. All your teammates reason exactly the same as you. The prompt may tell you what they are doing, but each prompt has a chance of giving the wrong value. Be cautious of this input error.
+                    2. You will have a series of teammates. All your teammates reason exactly the same as you. You cannot see them: you only know what their messages tell you.
                     3. The mission is a success once all target locations are cleared, and you have used the RECALL action to go back to start.
                     4. There are three types of target location: Sequential, which must be visited by three different agents at any point (you do not need to all visit at the same time). Joint, which must be visited by two different agents at the *same time*. And Exclusive, which must be visited by any agent.
                     5. Complete the mission as quick as possible.
@@ -859,12 +887,18 @@ class AgentHandler:
         if scenario == 1 and getattr(self.environment, "brief", ""):
             self.system_prompt += f"\nMISSION BRIEF:\n{self.environment.brief}\n"
 
+        if scenario == 1 and COMPLETION_KNOWLEDGE == "learned":
+            self.system_prompt += ("\nNOTE: You only learn that a target is complete by being there or from a teammate's "
+                                   "message, so a target in your list may already have been completed. The completed "
+                                   "targets you know of are sent with your messages automatically. RECALL once nothing in "
+                                   "your list is left that you can help with.\n")
+
         if scenario == 1 and CHANNEL == "bursty":
             self.system_prompt += ("\nNOTE: Any drone, you included, can drop out of contact for many rounds at a time. "
                                    "While a drone is out of contact it cannot send or receive messages. You are shown the "
                                    "last message you received from it and how old it is.\n")
 
-        if scenario == 1 and self.environment.vision_obstacles:
+        if scenario == 1 and OBSERVATION and self.environment.vision_obstacles:
             self.system_prompt += ("\nNOTE: Obstacles may block line of sight between drones. If line of sight to a teammate is blocked, you cannot see which target they are heading to. Radio messages are unaffected.\n")
 
         self.num_agents = num_agents
@@ -877,6 +911,8 @@ class AgentHandler:
         for idx in range(num_agents):
             self.agents.append(Agent(system_prompt=self.system_prompt, client=self.client, model=self.model, start_location=[0, 0, 1000], agent_index=idx, params=drone_params[idx]))
 
+        self.views = [[TargetView(t, i, a.known_done) for i, t in enumerate(self.environment.target_locations)]
+                      for a in self.agents]
         self.channel = None
         if CHANNEL == "bursty":
             layout = ";".join(f"{t.north_m:.3f},{t.east_m:.3f}" for t in self.environment.target_locations)
@@ -990,6 +1026,8 @@ class AgentHandler:
                        f"start {a.location[0]:.0f}, {a.location[1]:.0f}")
         out.append("Channel: " + (f"bursty, mean outage {OUTAGE_ROUNDS:g} rounds, connected a share q of the time"
                                   if CHANNEL == "bursty" else "each message lost independently with probability 1 - q"))
+        out.append("Completed targets: " + ("learned by being there or from a message" if COMPLETION_KNOWLEDGE == "learned"
+                                            else "known to every drone at once"))
         out.append("Constraints: " + (f"battery {BATTERY_RANGE_M:,.0f} m ({BATTERY_DRAIN} drain), full recharge "
                                       f"{BATTERY_RECHARGE_ROUNDS} rounds, lost when empty away from base"
                                       if BATTERY_RANGE_M else "no battery limit")
@@ -1125,7 +1163,8 @@ class AgentHandler:
           "min_battery_m", "deadlines", "deadlines_missed", "deadline_late_rounds", "deadline_list",
           "method", "llm_stages", "channel", "outage_rounds", "connected_share", "messages_connected", "brief_mode",
           "type_right_1", "type_total_1", "type_right_2", "type_total_2", "type_right_3", "type_total_3",
-          "cover_tp", "cover_fp", "cover_tn", "cover_fn", "cover_assumed_right", "cover_answers"]
+          "cover_tp", "cover_fp", "cover_tn", "cover_fn", "cover_assumed_right", "cover_answers",
+          "completion_knowledge"]
         
 
         target_types = self.environment.get_target_amounts()
@@ -1222,6 +1261,7 @@ class AgentHandler:
             self.environment.BRIEF,
             *self._type_counts(),
             *self._cover_stats(),
+            COMPLETION_KNOWLEDGE,
         ]
 
         append_summary_row(self.summary_log_path, header, row)
@@ -1252,6 +1292,53 @@ class AgentHandler:
             writer = csv.writer(f)
             writer.writerow(row)
 
+    # Completion knowledge -----------------------------------------------------
+    def _targets(self, agent_index):
+        """The target list as this drone knows it."""
+        if COMPLETION_KNOWLEDGE != "learned":
+            return self.environment.target_locations
+        return self.views[agent_index]
+
+    def _nothing_left(self, agent_index):
+        """Learned completions: no target is left that this drone knows of and could still help with. (A Sequential
+        target it has visited needs other drones, and it may never hear that they came.)"""
+        return not any(self._available(t, agent_index) for t in self._targets(agent_index))
+
+    def _learn_by_sight(self):
+        for agent in self.agents:
+            if agent.lost:
+                continue
+            for i, t in enumerate(self.environment.target_locations):
+                if (t.cleared and i not in agent.known_done
+                        and geo.point_distance(agent.location, t.get_location()) < VISIT_RADIUS_METERS):
+                    agent.known_done.add(i)
+
+    def _learn_from(self, agent, text, sender):
+        """Take in what a received message settles for good: that its sender went home, and the completed targets."""
+        if sender.inaction and not sender.lost:
+            agent.gone_home.add(sender.agent_index)
+        if COMPLETION_KNOWLEDGE != "learned" or text is None:
+            return
+        n = len(self.environment.target_locations)
+        if uses_hybrid_pipeline():
+            done = Codebook.decode(text, n).done
+        else:
+            tag = re.match(r"\[([^\]]*)\]", str(text))
+            part = re.search(r"(?:^|; )done (\d+(?:,\d+)*)", tag.group(1)) if tag else None
+            done = {int(i) for i in part.group(1).split(",")} if part else set()
+        agent.known_done.update(i for i in done if i < n)
+
+    def _repeat_final_messages(self):
+        """Learned completions: drones that went home keep repeating their last message."""
+        if COMPLETION_KNOWLEDGE != "learned":
+            return
+        if all(a.inaction for a in self.agents):
+            return
+        for agent in self.agents:
+            if (agent.inaction and not agent.lost and agent.message_text and agent.message_round is not None
+                    and self.num_rounds - agent.message_round >= RECALL_REPEAT_ROUNDS):
+                self._send_message(agent, agent.message_text, uses_hybrid_pipeline())
+
     # Update all agents on the situation, ask for a new course of action (or continue the current one)
     def update_agents(self):
 
@@ -1269,6 +1356,8 @@ class AgentHandler:
             down = [j for j, up in enumerate(self.channel.up) if not up]
             print(f"Round {self.num_rounds}: out of contact: {down if down else 'nobody'}")
 
+        self._repeat_final_messages()
+
         for agent in self.agents:
             self._charge(agent)
 
@@ -1277,7 +1366,7 @@ class AgentHandler:
         if uses_hybrid_pipeline() and self.scenario == 1:
             # Each drone folds this round's messages and observations into its own beliefs (no LLM here)
             for i in self.teammate_views:
-                self.agents[i].hybrid.observe(self._planner_scene(i), self.environment.target_locations)
+                self.agents[i].hybrid.observe(self._planner_scene(i), self._targets(i))
         to_prompt = [idx for idx in range(self.num_agents) if self.should_prompt(self.agents[idx])]
         print(f"Round {self.num_rounds}: prompting agents {to_prompt}")
 
@@ -1287,7 +1376,7 @@ class AgentHandler:
         for agent in self.agents:
             t = agent.target_index
             if isinstance(t, int) and t >= 0:
-                target = self.environment.target_locations[t]
+                target = self._targets(agent.agent_index)[t]
                 if target.cleared or (target.target_type == TargetType.SEQUENTIAL and agent.agent_index in target.visitors):
                     agent.target_index = None
 
@@ -1308,6 +1397,7 @@ class AgentHandler:
         for i, t in enumerate(self.environment.target_locations):
             if t.cleared and i not in self.completed_round:
                 self.completed_round[i] = self.num_rounds + 1
+        self._learn_by_sight()
         self.log_round()
         self.num_rounds += 1
         self.sim_end = time.perf_counter()
@@ -1326,7 +1416,7 @@ class AgentHandler:
             try:
                 kind, target = agent.htn.plan(agent_index,
                                               self.num_agents,
-                                              self.environment.target_locations,
+                                              self._targets(agent_index),
                                               self._planner_scene(agent_index))
                 agent.plan_times.append(time.perf_counter() - t0)
                 action = f"FLY {target}" if kind == "FLY" else kind
@@ -1358,13 +1448,19 @@ class AgentHandler:
         """Can this drone still help with the target? (The same rule that decides what its prompt lists.)"""
         return not target.cleared and not (target.target_type == TargetType.SEQUENTIAL and agent_index in target.visitors)
 
+    def _may_recall(self, agent_index):
+        """LLM_RECALL_RULE "when_done": may this drone go home for good?"""
+        if COMPLETION_KNOWLEDGE == "learned":
+            return self._nothing_left(agent_index)
+        return all(t.cleared for t in self.environment.target_locations)
+
     def _legal_actions(self, agent_index):
         """LLM_LEGAL_ACTIONS: the actions the reply format offers this drone right now."""
-        targets = self.environment.target_locations
+        targets = self._targets(agent_index)
         actions = [f"FLY {i}" for i, t in enumerate(targets) if self._available(t, agent_index)] + ["IDLE"]
         if BATTERY_RANGE_M:
             actions.append("RECHARGE")
-        if LLM_RECALL_RULE == "any" or all(t.cleared for t in targets):
+        if LLM_RECALL_RULE == "any" or self._may_recall(agent_index):
             actions.append("RECALL")
         return actions
 
@@ -1373,7 +1469,7 @@ class AgentHandler:
     # The LLM never chooses the action; if the A* search runs out of budget a greedy rule does.
     def _decide_hybrid(self, agent_index: int):
         agent = self.agents[agent_index]
-        targets = self.environment.target_locations
+        targets = self._targets(agent_index)
         scene = self._planner_scene(agent_index)
 
         def ask(system_prompt, user_prompt, key, ids):
@@ -1394,6 +1490,8 @@ class AgentHandler:
             agent.fallbacks += 1
             kind, target = agent.hybrid.fallback(agent_index, targets, scene)
             note = f"greedy fallback ({e})"
+        if COMPLETION_KNOWLEDGE == "learned" and kind == "IDLE" and self._nothing_left(agent_index):
+            kind, target = "RECALL", None
         agent.plan_times.append(agent.hybrid.last_plan_s)
         self._print_launch_read(agent_index)
 
@@ -1457,7 +1555,7 @@ class AgentHandler:
         target = self.environment.target_locations[t]
         heading = sum(1 for j, mate in enumerate(self.agents)
                       if j != agent_index and not mate.inaction and mate.last_target == t)
-        return heading >= target.required_drones
+        return target.cleared or heading >= target.required_drones   # (complete: only asked about when learned)
 
     # Render a coverage query's parsed reply, each answer checked against reality:
     # green = correct, red = wrong (with the actual answer), yellow = not a legal answer.
@@ -1637,7 +1735,7 @@ class AgentHandler:
             agent.target_index = None
         elif action == "RECALL":
             if (PLANNER_MODE == "llm" and LLM_RECALL_RULE == "when_done"
-                    and not all(t.cleared for t in self.environment.target_locations)):
+                    and not self._may_recall(agent_index)):
                 print(f"Agent {agent_index} tried to RECALL with targets incomplete; refused, idling.")
                 agent.recalls_refused += 1
                 agent.recall_refused_round = self.num_rounds
@@ -1653,7 +1751,7 @@ class AgentHandler:
             try:
                 index = int(action.removeprefix("FLY "))
                 if 0 <= index < len(self.environment.target_locations):
-                    t = self.environment.target_locations[index]
+                    t = self._targets(agent_index)[index]
                     if t.cleared or (t.target_type == TargetType.SEQUENTIAL and agent_index in t.visitors):
                         print(f"Agent {agent_index} chose unavailable target {index}; idling.")
                         agent.target_index = None
@@ -1672,9 +1770,11 @@ class AgentHandler:
                 text = text[:llm_text_limit()]
             data["message"] = f"{self._claim_tag(agent_index, len(text))} {text}".rstrip()
 
+        self._send_message(agent, str(data.get("message", "")), codebook)
+
+    def _send_message(self, agent, message, codebook):
         # Messages: count every attempt, and every attempt over the size limit. A binary codebook message is
         # measured in bits (limit 8 x MESSAGE_MAX_CHARS bits), anything else in characters.
-        message = str(data.get("message", ""))
         binary = codebook and Codebook.is_binary(message)
         if binary:
             limit = None if MESSAGE_MAX_CHARS is None else 8 * MESSAGE_MAX_CHARS
@@ -1698,15 +1798,20 @@ class AgentHandler:
         elif (self.environment.comms_down or random.random() >= agent.comms_quality
                 or (over_limit and MESSAGE_OVERFLOW == "drop")):
             agent.displayed_message = "Communication Failure."
+            agent.message_text = out
         else:
-            agent.displayed_message = out
+            agent.displayed_message = agent.message_text = out
+            for mate in self.agents:
+                if mate is not agent and (agent.comms_distance == -1 or geo.geometric_mean_3d(
+                        *agent.location, *mate.location) <= agent.comms_distance):
+                    self._learn_from(mate, out, agent)
         agent.message_round = self.num_rounds
 
     # Bursty channel -----------------------------------------------------------
     def _linked(self, i, j):
         """Can drones i and j reach each other this round?"""
         a, b = self.agents[i], self.agents[j]
-        return (self.channel.up[i] and self.channel.up[j] and not self.environment.comms_down
+        return (self.channel.up[i] and self.channel.up[j] and not a.lost and not b.lost and not self.environment.comms_down
                 and (b.comms_distance == -1
                      or geo.geometric_mean_3d(*b.location, *a.location) <= b.comms_distance))
 
@@ -1721,6 +1826,7 @@ class AgentHandler:
         for j, mate in enumerate(self.agents):
             if j != me and self._linked(j, me):
                 mate.inbox[me] = (text, self.num_rounds)
+                self._learn_from(mate, text, agent)
 
     def _heard_now(self, i, j):
         """What drone i currently has from teammate j: its latest message if i received that one and both are in
@@ -1765,7 +1871,7 @@ class AgentHandler:
 
                 # Teammates
                 for idx in range(len(self.agents)):
-                    if idx == agent_index or self.agents[idx].inaction:
+                    if idx == agent_index or idx in agent.gone_home:
                         continue
                    
                     teammate = self.agents[idx]
@@ -1807,14 +1913,16 @@ class AgentHandler:
                         else:
                             update_message += f"No message received from TEAMMATE {idx}\n"
 
-                all_targets_visited = all(t.visited for t in self.environment.target_locations)
+                learned, targets = COMPLETION_KNOWLEDGE == "learned", self._targets(agent_index)
+                state = "not known to be complete" if learned else "INCOMPLETE"
+                all_targets_visited = all(t.visited for t in targets)
                 if not all_targets_visited:
                     update_message += "\n"
 
                     # Theory of Scene would encourage a specific format
                     if PROMPT_STYLE == "tos":
                         slot_number = 0  # continues across tasks, starting at 0
-                        for idx, target in enumerate(self.environment.target_locations):
+                        for idx, target in enumerate(targets):
                             if target.visited:
                                # update_message += f"TASK {idx} COMPLETE\n"
                                pass
@@ -1834,10 +1942,11 @@ class AgentHandler:
 
                     # If Theory of Scene is not being used, use a more generic format
                     else:
-                        update_message += "The following targets have yet to be visited:\n"
+                        update_message += ("The following targets are not known to be complete:\n" if learned
+                                           else "The following targets have yet to be visited:\n")
                         available = 0
                         claims = self._heard_claims(agent_index) if PLANNER_MODE == "llm" and LLM_CLAIM_TAGS else {}
-                        for idx, target in enumerate(self.environment.target_locations):
+                        for idx, target in enumerate(targets):
                             if target.visited:
                                 pass
                                 #update_message += f"Target {idx} has been cleared, choose another target.\n"
@@ -1845,7 +1954,7 @@ class AgentHandler:
                             elif not (target.target_type == TargetType.SEQUENTIAL and agent_index in target.visitors):
                                 available += 1
                                 name = f"{target.site_name}, " if target.site_name else ""
-                                update_message += (f"Target {idx} ({name}{self._type_text(target, agent_index)}): INCOMPLETE"
+                                update_message += (f"Target {idx} ({name}{self._type_text(target, agent_index)}): {state}"
                                                    + self._deadline_text(idx))
                                 if PLANNER_MODE == "llm" and LLM_CLAIM_TAGS and claims.get(idx):
                                     update_message += " <- " + "; ".join(self._claim_text(*c) for c in claims[idx])
@@ -1861,15 +1970,20 @@ class AgentHandler:
                                     update_message += (f"    Location: X={target.north_m:.1f}m, Y={target.east_m:.1f}m, "
                                                        f"{distance:.0f} meters away{trip}\n")
                             elif LLM_SHOW_VISITED_OPEN and PLANNER_MODE == "llm":
-                                left = target.required_drones - len(target.visitors)
+                                left = target.required_drones - 1      # it only knows of its own visit
+                                if learned:       # it cannot know how many teammates came after it
+                                    update_message += (f"Target {idx} (Sequential): you have already visited it; the rest is up "
+                                                       f"to your teammates. FLY {idx} is not available to you.\n")
+                                    continue
                                 update_message += (f"Target {idx} (Sequential): INCOMPLETE, but you have already visited it; "
-                                                   f"it needs {left} more drone{'s' if left != 1 else ''} other than you. "
+                                                   f"it needs {left} drones other than you, some of whom may have been there already. "
                                                    f"FLY {idx} is not available to you.\n")
                         if LLM_SHOW_COMPLETED and PLANNER_MODE == "llm":
                             update_message += self._completed_text(agent)
                         if LLM_SHOW_VISITED_OPEN and PLANNER_MODE == "llm" and not available:
-                            update_message += ("Every incomplete target needs drones other than you. IDLE until your "
-                                               "teammates finish them, then RECALL.\n")
+                            update_message += ("Nothing is left that you can help with. You should now RECALL.\n" if learned
+                                               else "Every incomplete target needs drones other than you. IDLE until your "
+                                                    "teammates finish them, then RECALL.\n")
                     if (PLANNER_MODE == "llm" and agent.recall_refused_round is not None
                             and self.num_rounds - agent.recall_refused_round <= 1):
                         update_message += ("\nYour RECALL was refused: targets are still incomplete. RECALL is only "
@@ -1916,14 +2030,22 @@ class AgentHandler:
         own = re.match(r"(?:FLY|AT) (\d+)", head)
         own = int(own.group(1)) if own else None
         reports = []
-        for idx, t in enumerate(self.environment.target_locations):
+        for idx, t in enumerate(self._targets(agent_index)):
             if (idx == own or t.cleared or t.target_type == TargetType.EXCLUSIVE
                     or not type_is_known(t, agent_index)):
                 continue
-            need = 2 if t.target_type == TargetType.JOINT else t.required_drones - len(t.visitors)
+            need = 2      # Joint: two together; Sequential: two more besides this drone (it only knows its own visit)
             if need > 0:
                 reports.append(f"{idx} {t.target_type.value} needs {need}")
         tag = [head]
+        if COMPLETION_KNOWLEDGE == "learned" and self.agents[agent_index].known_done:
+            done, room = sorted(self.agents[agent_index].known_done), math.inf
+            if LLM_FIT_MESSAGES and MESSAGE_MAX_CHARS is not None:
+                room = MESSAGE_MAX_CHARS - text_len - len(f"[{head}; done ] ")
+            while done and len(",".join(map(str, done))) > room:
+                done.pop(0)
+            if done:
+                tag.append("done " + ",".join(map(str, done)))
         for report in reports[:LLM_TAG_REPORTS]:
             if (LLM_FIT_MESSAGES and MESSAGE_MAX_CHARS is not None
                     and len("[" + "; ".join(tag + [report]) + "] ") + text_len > MESSAGE_MAX_CHARS):
@@ -1932,7 +2054,7 @@ class AgentHandler:
         return "[" + "; ".join(tag) + "]"
 
     def _claim_head(self, agent_index):
-        agent, targets = self.agents[agent_index], self.environment.target_locations
+        agent, targets = self.agents[agent_index], self._targets(agent_index)
         for idx, t in enumerate(targets):
             if (not t.cleared and t.target_type == TargetType.JOINT and type_is_known(t, agent_index)
                     and geo.point_distance(agent.location, t.get_location()) < VISIT_RADIUS_METERS):
@@ -1962,7 +2084,7 @@ class AgentHandler:
                 continue
             if self.channel is not None:       # the last message received, while a claim in it can still be believed
                 text, sent = agent.inbox.get(idx, ("", self.num_rounds))
-                if teammate.inaction or (self.num_rounds - sent >= HYBRID_MEMORY_TTL
+                if idx in agent.gone_home or (self.num_rounds - sent >= HYBRID_MEMORY_TTL
                                          and self._heard_now(agent_index, idx) != text):
                     continue
             elif not (teammate.comms_distance == -1 or
@@ -2001,7 +2123,7 @@ class AgentHandler:
 
     # LLM_SHOW_COMPLETED: which targets are done, and whether this drone is standing at one of them
     def _completed_text(self, agent):
-        targets = self.environment.target_locations
+        targets = self._targets(agent.agent_index)
         done = [idx for idx, t in enumerate(targets) if t.visited]
         text = ""
         if done:
@@ -2050,7 +2172,7 @@ class AgentHandler:
         if agent.target_index is None or agent.target_index == -1:
             return True
 
-        target = self.environment.target_locations[agent.target_index]
+        target = self._targets(agent.agent_index)[agent.target_index]
 
         # Arrived at its intended location, needs a new target
         if geo.point_distance(agent.location, target.get_location()) < VISIT_RADIUS_METERS:
@@ -2073,7 +2195,7 @@ class AgentHandler:
         # Slots come from the type only if the drone knows it; otherwise use the guess
         hybrid = uses_hybrid_pipeline()
         if hybrid:     # the true type when known, else what this drone learned from teammates or estimated
-            slots = agent.hybrid.need_for(agent.target_index, self.environment.target_locations,
+            slots = agent.hybrid.need_for(agent.target_index, self._targets(me),
                                           lambda t: type_is_known(t, me))
         else:
             slots = target.required_drones if type_is_known(target, me) else UNKNOWN_SLOT_GUESS
@@ -2106,7 +2228,7 @@ class AgentHandler:
         me = self.agents[agent_index]
         seen = {}
         for idx, mate in enumerate(self.agents):
-            if idx == agent_index or mate.inaction:
+            if idx == agent_index or idx in me.gone_home:
                 continue
             if self.environment.sensing_down or (not OBSERVATION):
                 seen[idx] = "sensor_failure"
@@ -2126,7 +2248,7 @@ class AgentHandler:
         me = self.agents[agent_index]
         heard = {}
         for idx, mate in enumerate(self.agents):
-            if idx == agent_index or mate.inaction:
+            if idx == agent_index or idx in me.gone_home:
                 continue
             if self.channel is not None:
                 heard[idx] = self._heard_now(agent_index, idx)
