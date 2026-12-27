@@ -1015,8 +1015,9 @@ class HybridPlanner:
                  f"YOUR LOCATION: X={loc[0]:.0f}m, Y={loc[1]:.0f}m", "", "TEAMMATES YOU CAN HEAR:"]
         heard = [j for j in sorted(self.active) if j not in silent]
         for j in heard:
-            b = self.beliefs[j]
-            lines.append(f"  Agent {j}: " + ("idle" if b.target is None else f"flying to target {b.target}"))
+            b = self.beliefs.get(j)      # None: the target it last claimed is complete and it has not claimed a new one yet
+            lines.append(f"  Agent {j}: " + ("between targets (the one it last claimed is complete)" if b is None else
+                                             "idle" if b.target is None else f"flying to target {b.target}"))
         if not heard:
             lines.append("  none")
         lines.append("\nSILENT TEAMMATES:")
@@ -1027,7 +1028,7 @@ class HybridPlanner:
             lines.append(("\nCOMPLETED TARGETS YOU WERE TOLD OF, with the round you learned it: " if self.cfg.completion_learned
                           else "\nTARGETS COMPLETED BY TEAMMATES (latest last): ")
                          + ", ".join(f"{i} (round {r})" for r, i in done[-6:]))
-        heading = Counter(self.beliefs[j].target for j in heard if self.beliefs[j].target is not None)
+        heading = Counter(self.beliefs[j].target for j in heard if j in self.beliefs and self.beliefs[j].target is not None)
         lines.append("\nTARGETS NOT KNOWN TO BE COMPLETE:" if self.cfg.completion_learned else "\nOPEN TARGETS:")
         for i, t in enumerate(targets):
             if t.cleared:
