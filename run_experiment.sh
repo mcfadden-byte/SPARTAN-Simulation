@@ -10,10 +10,14 @@
 #   learned   only by being there or from a teammate's message
 #   e.g.  COMPLETIONS=learned bash run_experiment.sh pilot      Each setting gets its own results folder.
 #
+# Results go to a "results" folder NEXT TO this repository (/home/jdmcfadd/results for /home/jdmcfadd/TUCLAR-Simulation).
+# Set RESULTS to a full path to put them somewhere else.
+#
 # Other settings (environment variables): PARALLEL (missions at once), OUTAGE_ROUNDS, BRIEF, METHODS, RESULTS.
 # Safe to stop and restart: missions already in the results are skipped, so running the same command again after a
 # server crash runs only what is missing.
 set -u
+cd "$(dirname "$0")" || exit 1      # works from any folder
 MODE=${1:-pilot}
 PARALLEL=${PARALLEL:-20}
 OUTAGE_ROUNDS=${OUTAGE_ROUNDS:-20}
@@ -29,8 +33,9 @@ case "$MODE" in
   full)  QS="0.0 0.2 0.4 0.6 0.8 1.0"; RUNS=100 ;;
   *) echo "usage: bash run_experiment.sh pilot|full|nollm-pilot|nollm-full"; exit 2 ;;
 esac
-RESULTS=${RESULTS:-results/bursty_${MODE}_$COMPLETIONS}
+RESULTS=${RESULTS:-$(cd .. && pwd)/results/bursty_${MODE}_$COMPLETIONS}
 export LOG_DIR=$RESULTS
+echo "Results folder: $RESULTS"
 mkdir -p "$RESULTS"
 URL=${LLM_BASE_URL:-http://localhost:8000/v1}
 missing=0

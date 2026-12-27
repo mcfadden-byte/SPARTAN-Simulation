@@ -1164,7 +1164,7 @@ class AgentHandler:
           "method", "llm_stages", "channel", "outage_rounds", "connected_share", "messages_connected", "brief_mode",
           "type_right_1", "type_total_1", "type_right_2", "type_total_2", "type_right_3", "type_total_3",
           "cover_tp", "cover_fp", "cover_tn", "cover_fn", "cover_assumed_right", "cover_answers",
-          "completion_knowledge"]
+          "completion_knowledge", "tasks_done_round"]
         
 
         target_types = self.environment.get_target_amounts()
@@ -1262,6 +1262,10 @@ class AgentHandler:
             *self._type_counts(),
             *self._cover_stats(),
             COMPLETION_KNOWLEDGE,
+            # Rounds until the last task was complete (num_rounds also counts the flight home and, with learned
+            # completions, the time drones spend finding out that everything is done). Empty if the mission failed first.
+            max(self.completed_round.values(), default=0)
+            if len(self.completed_round) == len(self.environment.target_locations) else "",
         ]
 
         append_summary_row(self.summary_log_path, header, row)

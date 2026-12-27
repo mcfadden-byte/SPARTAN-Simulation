@@ -71,18 +71,20 @@ def main(path):
 
     table("Missions flown (failed)", methods, qs,
           lambda m, q: f"{len(pick(m, q))} ({sum(r['success'] != 'True' for r in pick(m, q))})")
-    table("Mission duration, rounds (missions completed by every method)", methods, qs,
-          lambda m, q: ci([num(data[(m, x, s)], "num_rounds") for x, s in pairs(q)]))
-    for base in ("htn", "llm"):
-        if base in methods:
-            table(f"Paired difference from {base}, rounds (negative = faster)", [m for m in methods if m != base], qs,
-                  lambda m, q: ci([num(data[(m, x, s)], "num_rounds") - num(data[(base, x, s)], "num_rounds")
-                                   for x, s in pairs(q)]))
-    if "spartan" in methods:
-        table("What each stage adds: SPARTAN minus the version without it, rounds",
-              [m for m in ("spartan_pre", "spartan_during") if m in methods], qs,
-              lambda m, q: ci([num(data[("spartan", x, s)], "num_rounds") - num(data[(m, x, s)], "num_rounds")
-                               for x, s in pairs(q)]))
+    print("\nBelow: missions completed by every method.")
+    for col, name in (("tasks_done_round", "ALL TASKS COMPLETE"), ("num_rounds", "MISSION DURATION (until every UAV is home)")):
+        if not any(r.get(col) for r in data.values()):
+            continue
+        table(f"{name}, rounds", methods, qs, lambda m, q: ci([num(data[(m, x, s)], col) for x, s in pairs(q)]))
+        for base in ("htn", "llm"):
+            if base in methods and len(methods) > 1:
+                table(f"  paired difference from {base} (negative = faster)", [m for m in methods if m != base], qs,
+                      lambda m, q: ci([num(data[(m, x, s)], col) - num(data[(base, x, s)], col) for x, s in pairs(q)]))
+        stages = [m for m in ("spartan_pre", "spartan_during") if m in methods]
+        if "spartan" not in methods or not stages:
+            continue
+        table("  what each stage adds: SPARTAN minus the version without it", stages, qs,
+              lambda m, q: ci([num(data[("spartan", x, s)], col) - num(data[(m, x, s)], col) for x, s in pairs(q)]))
         print("  (spartan_pre row: value of the during-mission stage; spartan_during row: value of the brief)")
 
     mean = lambda m, q, f: st.mean([f(r) for r in pick(m, q)]) if pick(m, q) else float("nan")
