@@ -404,7 +404,8 @@ Answer for every site listed.
 """
 
 BRIEF_SITES_WORKSHEET = """
-Use the "reason" field as your working space, before the answers: for each kind of place the operator singled out, write how many drones it needs and which site ids belong to it. For example: "bakeries, 2 drones: 4, 9. farms, 3 drones: 1, 12."
+Use the "reason" field as your working space, before the answers. Go through the list site by site, in order, and skip none: write the site id, its name, which kind the operator singled out it belongs to (or "none"), and the drones it needs. Judge what the place is, not how it is worded. For example, if the operator had said that bakeries need 2 drones and farms need 3: "0 corner bread shop: bakery, 2; 1 gas station: none, 1; 2 dairy: farm, 3".
+Then copy those numbers into the answers.
 """
 
 
@@ -467,6 +468,7 @@ class HybridPlanner:
         self.stats = Counter()       # llm_influenced, llm_changed, node_questions, node_unknown, node_failed, probes
         self.last_node_answers = []  # [(kind, target, answer or None)] from this decision's node queries (grading)
         self.cover_defaults = {}     # target -> what the planner assumed about its coverage before asking (grading)
+        self.in_contact = set()      # teammates whose latest message this drone has and who can be heard now
         self.completed_seen = {}     # target -> (round it was first seen complete, whether this drone had visited it)
         self.hold_since = None       # (target, round) this drone started waiting at its target
         self.set_aside = {}          # target -> round until which this drone leaves it alone (hold timeout)
@@ -486,6 +488,7 @@ class HybridPlanner:
         views = scene["teammate_targets"]
         messages = scene.get("messages") or {} if self.cfg.use_messages else {}
         self.active = set(views)
+        self.in_contact = set()
         self.lost_msg = set()
         new = {}
         for i, t in enumerate(targets):
@@ -498,6 +501,8 @@ class HybridPlanner:
             text = messages.get(j)
             if text is not None:
                 decoded = Codebook.decode(text, len(targets))
+                if decoded.has_claim:
+                    self.in_contact.add(j)
                 if self.cfg.share_types:
                     for t, kind in decoded.types.items():
                         if 0 <= t < len(targets):
@@ -551,8 +556,10 @@ class HybridPlanner:
         return {j: b.target for j, b in self.beliefs.items() if b.source != "memory"}
 
     def silent(self):
-        """Active teammates with no current information: the LLM's job."""
-        return sorted(j for j in self.active if j not in self.beliefs or self.beliefs[j].source == "memory")
+        """Active teammates with no current information: the LLM's job. A teammate whose latest message did arrive is not
+        silent, even when the target it claimed has just been completed: its next message is about to come."""
+        return sorted(j for j in self.active if j not in self.in_contact
+                      and (j not in self.beliefs or self.beliefs[j].source == "memory"))
 
     def type_learned(self, target_index):
         return target_index in self.learned_types
@@ -769,7 +776,22 @@ class HybridPlanner:
             if isinstance(val, bool):
                 self.coverage[t] = Judgment(val, rnd)
 
-    def _inputs(self, targets, scene, silent, with_llm=True):
+    def _choose(self, agent_index, num_agents, targets, scene, silent, final=False, budget=None):
+        """Plan with everything believed. An LLM "covered" only lowers a target's priority: a drone that would otherwise
+        have nothing to do goes and checks such a target instead of hovering, since it cannot know the answer is right
+        (and with learned completions cannot go home before it does)."""
+        claims, _, need, applied = self._inputs(targets, scene, silent)
+        action = self._plan_with(agent_index, num_agents, targets, scene, claims, need, budget, final)
+        if action[0] == "IDLE" and any(jd.covered for jd in applied.values()):
+            claims, _, need, _ = self._inputs(targets, scene, silent, believe_covered=False)
+            check = self._plan_with(agent_index, num_agents, targets, scene, claims, need, budget, final)
+            if check[0] != "IDLE":
+                if final:
+                    self.stats["llm_checks"] += 1
+                return check
+        return action
+
+    def _inputs(self, targets, scene, silent, with_llm=True, believe_covered=True):
         """Everything the planner is told, built from this drone's knowledge. with_llm=False leaves out every
         LLM contribution (beliefs, judgments, type estimates), which is how the LLM's effect is measured.
         Returns (teammate_targets, sources, need_override, applied_judgments).
@@ -791,7 +813,8 @@ class HybridPlanner:
             if b.source == "llm" and not with_llm:
                 continue
             claims[j], sources[j] = b.target, b.source
-        judged = {t: jd for t, jd in self.coverage.items() if not targets[t].cleared} if with_llm else {}
+        judged = {t: jd for t, jd in self.coverage.items() if not targets[t].cleared
+                  and (believe_covered or not jd.covered)} if with_llm else {}
         for j in [j for j, src in sources.items() if src == "memory" and claims[j] in judged]:
             del claims[j], sources[j]
 
@@ -884,10 +907,8 @@ class HybridPlanner:
     def _probe(self, agent_index, num_agents, targets, scene, silent):
         """First move under the current inputs (short budget); None if the search could not finish."""
         self.stats["probes"] += 1
-        claims, _, need_override, _ = self._inputs(targets, scene, silent)
         try:
-            return self._plan_with(agent_index, num_agents, targets, scene, claims, need_override,
-                                   budget=self.cfg.probe_budget_s)
+            return self._choose(agent_index, num_agents, targets, scene, silent, budget=self.cfg.probe_budget_s)
         except (PlanningBudgetExceeded, PlanningFailed):
             return None
 
@@ -1092,7 +1113,7 @@ class HybridPlanner:
     def _brief_prompts(self, targets, scene, questions):
         """System and user prompt for the launch read: the brief and every site's position, nothing else."""
         if any(getattr(targets[i], "site_name", "") for _, i in questions):
-            hint = ("<each kind of place, the drones it needs, and its site ids>" if self.cfg.brief_worksheet
+            hint = ("<every site in order: id, name, kind or none, drones>" if self.cfg.brief_worksheet
                     else "<one short sentence>")
             system = BRIEF_SITES_SYSTEM_PROMPT.format(
                 worksheet=BRIEF_SITES_WORKSHEET if self.cfg.brief_worksheet else "", reason_hint=hint)
@@ -1193,7 +1214,7 @@ class HybridPlanner:
         self.last_used = {j: b for j, b in self.beliefs.items() if j in claims}
         self.last_used_coverage = applied
         self.stats["convention_claims"] += sum(1 for src in sources.values() if src == "convention")
-        action = self._plan_with(agent_index, num_agents, targets, scene, claims, need_override, final=True)
+        action = self._choose(agent_index, num_agents, targets, scene, silent, final=True)
 
         # Did anything the LLM supplied change the move? Plan again without it (only when the inputs differ).
         if self.cfg.use_llm:
