@@ -523,6 +523,17 @@ def parse_args():
                         help="HTN planner used by htn_llm and hybrid (HTN_BACKEND in agent.py)")
     parser.add_argument("--comms-quality", type=_unit_interval, default=None,
                         help="chance (0-1) that a message a drone sends gets through, for every drone")
+    parser.add_argument("--channel", choices=["iid", "bursty"], default=None,
+                        help="how communication fails: iid = each message lost independently; bursty = each drone is out "
+                             "of contact for whole stretches and connected a share --comms-quality of the time")
+    parser.add_argument("--outage-rounds", type=float, default=None,
+                        help="bursty channel: mean length of an outage in rounds (OUTAGE_ROUNDS)")
+    parser.add_argument("--llm-stages", choices=["both", "pre", "during"], default=None,
+                        help="hybrid: which LLM stages run. pre = only the brief read at launch; during = only the "
+                             "in-flight coverage questions, without the brief (HYBRID_LLM_STAGES)")
+    parser.add_argument("--cover-commit", choices=["on", "off"], default=None,
+                        help="hybrid: coverage questions list the evidence and must be answered yes or no (on), or the "
+                             "earlier question that allowed 'unknown' (off)")
     parser.add_argument("--llm-framing", choices=["node", "coverage", "teammate"], default=None,
                         help="hybrid mode: what the LLM is asked. coverage = does each target already have enough "
                              "drones heading to it; teammate = what is each silent teammate doing (HYBRID_LLM_FRAMING)")
@@ -558,8 +569,9 @@ def parse_args():
                         help="what happens to an over-limit message: cut to the limit, or never delivered")
     parser.add_argument("--slot-rule", choices=["sector", "none"], default=None,
                         help="hybrid/htn: split open slots among teammates nobody has news of (sector) or not (none)")
-    parser.add_argument("--brief", choices=["off", "zones"], default=None,
-                        help="mission-brief scenario: target types follow a zone rule described only in text")
+    parser.add_argument("--brief", choices=["off", "zones", "sites"], default=None,
+                        help="mission-brief scenario: zones = types follow a position rule stated in the brief; sites = the "
+                             "same missions, but sites have names and the brief describes kinds of places in plain words")
     parser.add_argument("--type-prior", choices=["auto", "none", "llm", "rule", "oracle"], default=None,
                         help="where unknown target types are estimated from (auto: the LLM reads the brief when on)")
     parser.add_argument("--type-visibility", choices=["all", "any_visit", "own_visit"], default=None,
@@ -648,6 +660,7 @@ def apply_agent_settings(args):
         agent_mod.LLM_SHOW_VISITED_OPEN = agent_mod.LLM_MESSAGE_AGE = agent_mod.LLM_COORDINATION_GUIDE = on
         agent_mod.LLM_SHOW_COMPLETED = on
         agent_mod.LLM_CLAIM_TAGS = on
+        agent_mod.LLM_LEGAL_ACTIONS = agent_mod.LLM_FIT_MESSAGES = agent_mod.LLM_SHOW_STATUS = on
     if args.llm_recall_rule is not None:
         agent_mod.LLM_RECALL_RULE = args.llm_recall_rule
     if args.llm_show_visited is not None:
@@ -670,6 +683,16 @@ def apply_agent_settings(args):
         agent_mod.BATTERY_RECHARGE_ROUNDS = args.recharge_rounds
     if args.deadlines is not None:
         agent_mod.DEADLINE_FRACTION = 0 if args.deadlines.lower() == "off" else float(args.deadlines)
+    if args.channel is not None:
+        agent_mod.CHANNEL = args.channel
+    if args.outage_rounds is not None:
+        if args.outage_rounds < 1:
+            sys.exit("--outage-rounds must be at least 1")
+        agent_mod.OUTAGE_ROUNDS = args.outage_rounds
+    if args.llm_stages is not None:
+        agent_mod.HYBRID_LLM_STAGES = args.llm_stages
+    if args.cover_commit is not None:
+        agent_mod.HYBRID_COVER_COMMIT = args.cover_commit == "on"
     if args.llm_framing is not None:
         agent_mod.HYBRID_LLM_FRAMING = args.llm_framing
     if args.brief_worksheet is not None:
@@ -702,6 +725,8 @@ def apply_agent_settings(args):
           f"llm_sees_coords={agent_mod.SHOW_TARGET_COORDS}")
     if Environment.BRIEF != "off" and agent_mod.TARGET_TYPE_VISIBILITY == "all":
         print("NOTE: with type visibility 'all' every type is already known, so the mission brief changes nothing.")
+    print(f"Method: {agent_mod.method_label()} | channel={agent_mod.CHANNEL}"
+          + (f", mean outage {agent_mod.OUTAGE_ROUNDS:g} rounds" if agent_mod.CHANNEL == "bursty" else ""))
     print(f"Settings: planner={agent_mod.PLANNER_MODE}, htn_backend={agent_mod.HTN_BACKEND}, "
           f"llm_framing={agent_mod.HYBRID_LLM_FRAMING}, "
           f"comms_quality={DRONE_OVERRIDES.get('comms_quality', DroneParams().comms_quality)}")

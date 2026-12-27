@@ -48,6 +48,7 @@ COMMS_FAILURE_TEXT = "Communication Failure."
 FRAMINGS = ("node", "coverage", "teammate")
 SLOT_RULES = ("sector", "none")
 BRIEF_MODES = ("none", "llm", "rule", "oracle")
+STAGES = ("both", "pre", "during")
 ENCODINGS = ("binary", "text")
 
 
@@ -78,20 +79,26 @@ class HybridConfig:
     convention_slack: float = 1.5     # a teammate's sector share lapses after slack x its expected finish (+10 rounds)
     hold_timeout: int = 15            # rounds a drone waits alone at a target before setting it aside (0 = never)
     hold_cooldown: int = 30           # rounds a target stays set aside after a hold timeout
+    stages: str = "both"              # which LLM stages run: "pre" (the launch brief read only), "during" (in-flight
+                                      # coverage questions only; the brief is never read or shown) or "both"
+    cover_commit: bool = True         # in-flight coverage questions: only asked when there is some evidence about a
+                                      # silent teammate, which the prompt lists, and answered yes or no. False: the
+                                      # earlier question, which also allowed "unknown" and listed no evidence
     brief_worksheet: bool = True      # launch brief read: the reply's "reason" field is used to list the sites at each
                                       # end the brief names before answering (written working, not thinking mode)
 
     def __post_init__(self):
         for name, value, allowed in (("framing", self.framing, FRAMINGS), ("slot_rule", self.slot_rule, SLOT_RULES),
                                      ("brief_mode", self.brief_mode, BRIEF_MODES),
-                                     ("encoding", self.encoding, ENCODINGS)):
+                                     ("encoding", self.encoding, ENCODINGS), ("stages", self.stages, STAGES)):
             if value not in allowed:
                 raise ValueError(f"unknown {name} {value!r}; use one of {', '.join(allowed)}")
 
     def label(self):
         return (f"llm={int(self.use_llm)},msg={int(self.use_messages)},types={int(self.share_types)},"
                 f"ttl={self.belief_ttl},mttl={self.memory_ttl},stale={self.stale_fallback},frame={self.framing},"
-                f"slots={self.slot_rule},prior={self.brief_mode},hold={self.hold_timeout}/{self.hold_cooldown},sheet={int(self.brief_worksheet)},enc={self.encoding}"
+                f"slots={self.slot_rule},prior={self.brief_mode},hold={self.hold_timeout}/{self.hold_cooldown},sheet={int(self.brief_worksheet)},enc={self.encoding},"
+                f"stages={self.stages},commit={int(self.cover_commit)}"
                 f"{'' if self.message_max_chars is None else f',fit={self.message_max_chars}'}")
 
 
@@ -319,6 +326,47 @@ Answer every question listed.
 """
 
 
+# In-flight coverage questions with cover_commit: the evidence is in the question and the answer is yes or no.
+COVER_SYSTEM_PROMPT = """
+You are one drone in a team of drones on a mission. Communication drops out, so you often cannot hear some teammates.
+A route planner chooses your actions. It asks whether your TEAMMATES (not you) are already sending enough drones to a target. Each question is asked only because your answer could change your next move.
+
+Answer "yes" if you think the teammates heading to (or waiting at) the target are at least as many as it needs: you will then leave it to them. Answer "no" if you think it still needs more drones: you may then go there yourself.
+You must choose the more likely answer; there is no "unknown". Both mistakes cost time: a wrong "yes" leaves the target unattended, a wrong "no" sends you on a wasted flight.
+
+How teammates behave (every drone runs the same planner as you):
+- A drone flies in a straight line to its target and stays with it until it is complete, then usually takes a near open target that still needs drones.
+- So a silent teammate whose last reported target is still open is most likely still on its way there, or waiting there for a partner.
+- If that target has since been completed, the teammate has moved on, most likely to an open target close to it.
+- A completed target that you did not visit means a teammate was there at that time.
+- A silent teammate that nobody has heard from follows the default plan listed for it, in order, when one is given.
+- One teammate can only be heading to one target at a time.
+
+First use "reason" to say, in a sentence or two, where each silent teammate most likely is now. Then answer.
+Reply with a single JSON object and nothing else:
+{"reason": "<where each silent teammate most likely is>", "answers": {"<question id>": "<yes or no>"}}
+Answer every question listed.
+"""
+
+
+BRIEF_SITES_SYSTEM_PROMPT = """
+You are one drone in a team of drones, about to take off. Before the mission the operator gives you a brief in their own words. It says that some kinds of places need more than one drone, and that everything else needs a single drone. Each site in the list has a name.
+
+Your job: decide which kind of place each site is, apply what the operator said about that kind, and say how many drones each site needs:
+"1" (one drone, one visit), "2" (two drones there at the same time) or "3" (three different drones, at any time).
+
+The operator describes kinds of places, not individual sites, so match by meaning, not by words. A site that belongs to none of the kinds the operator singled out needs 1. A few sites may turn out to be exceptions; that is not a reason to answer "unknown". Answer "unknown" only if the brief gives you nothing to go on.
+{worksheet}
+Reply with a single JSON object and nothing else:
+{{"reason": "{reason_hint}", "answers": {{"type_<site id>": "<1, 2, 3 or unknown>"}}}}
+Answer for every site listed.
+"""
+
+BRIEF_SITES_WORKSHEET = """
+Use the "reason" field as your working space, before the answers: for each kind of place the operator singled out, write how many drones it needs and which site ids belong to it. For example: "bakeries, 2 drones: 4, 9. farms, 3 drones: 1, 12."
+"""
+
+
 BRIEF_SYSTEM_PROMPT = """
 You are one drone in a team of drones, about to take off. Before the mission you are given a mission brief. It says which sites need more than one drone, picking them out by their position (for example "the 3 sites furthest north"), and says the remaining sites need a single drone.
 
@@ -377,6 +425,8 @@ class HybridPlanner:
         self.claim_since = {}        # teammate -> (target, round its current claim was first seen)
         self.stats = Counter()       # llm_influenced, llm_changed, node_questions, node_unknown, node_failed, probes
         self.last_node_answers = []  # [(kind, target, answer or None)] from this decision's node queries (grading)
+        self.cover_defaults = {}     # target -> what the planner assumed about its coverage before asking (grading)
+        self.completed_seen = {}     # target -> (round it was first seen complete, whether this drone had visited it)
         self.hold_since = None       # (target, round) this drone started waiting at its target
         self.set_aside = {}          # target -> round until which this drone leaves it alone (hold timeout)
         self.last_plan_s = 0.0       # wall-clock seconds spent in the last A* search (excludes the LLM)
@@ -397,6 +447,9 @@ class HybridPlanner:
         self.active = set(views)
         self.lost_msg = set()
         new = {}
+        for i, t in enumerate(targets):
+            if t.cleared and i not in self.completed_seen:
+                self.completed_seen[i] = (rnd, self.me in t.visitors)
 
         for j in self.active:
             belief = None
@@ -805,15 +858,17 @@ class HybridPlanner:
         claims, _, _, _ = self._inputs(targets, scene, silent)
         fresh = Counter(b.target for b in self.beliefs.values() if b.source in ("msg", "obs"))
         candidates = []
+        # With cover_commit the LLM is only asked when there is something to reason from
+        evidence = not self.cfg.cover_commit or self._has_evidence(silent)
         for i, t in enumerate(targets):
             if t.cleared:
                 continue
             dist = math.dist(scene["location"], t.get_location())
-            unknown_type = (bool(scene.get("brief")) and not known(t) and i not in self.learned_types
+            unknown_type = (self.cfg.stages == "both" and bool(scene.get("brief")) and not known(t) and i not in self.learned_types
                             and i not in self.type_beliefs)      # without a brief the LLM has nothing to go on
             if unknown_type:
                 candidates.append((dist, "type", i))
-            if (i not in self.coverage and fresh[i] < self.need_of(i, targets, known)
+            if (evidence and i not in self.coverage and fresh[i] < self.need_of(i, targets, known)
                     and not (t.target_type == TargetType.SEQUENTIAL and self.me in t.visitors)):
                 candidates.append((dist, "cover", i))
         candidates.sort()
@@ -826,6 +881,7 @@ class HybridPlanner:
         for _, kind, i in candidates:
             if kind == "cover":
                 covered_now = sum(1 for v in claims.values() if v == i) >= self.need_of(i, targets, known)
+                self.cover_defaults[i] = covered_now
                 self.coverage[i] = Judgment(not covered_now, rnd)
                 try:
                     alts = [self._probe(agent_index, num_agents, targets, scene, silent)]
@@ -842,6 +898,86 @@ class HybridPlanner:
             if default is None or any(a is None or a != default for a in alts):
                 asked.append((kind, i))
         return asked
+
+    def _has_evidence(self, silent):
+        """Is there anything to infer a silent teammate's whereabouts from: an earlier claim, or a target completed
+        without this drone?"""
+        return any(j in self.last_known for j in silent) or any(not mine for _, mine in self.completed_seen.values())
+
+    def _teammate_evidence(self, j, targets, rnd, speed, plans):
+        """One line on a silent teammate: its last claim, how far along that must be, and what it would do next."""
+        lk = self.last_known.get(j)
+        if lk is None:
+            text = f"nothing heard from it since launch ({rnd} rounds ago)"
+            if plans.get(j):
+                text += "; its default plan is targets " + ", ".join(map(str, plans[j])) + ", in that order"
+            return text
+        ago = rnd - lk.round
+        if lk.target is None:
+            return f"idle when last heard, {ago} rounds ago"
+        t = targets[lk.target]
+        text = f"last heard {ago} rounds ago, flying to target {lk.target}"
+        since = self.claim_since.get(j)
+        flown = rnd - (since[1] if since and since[0] == lk.target else lk.round)
+        if t.cleared:
+            when = self.completed_seen.get(lk.target, (rnd, False))[0]
+            near = sorted((math.dist(t.get_location(), u.get_location()), i) for i, u in enumerate(targets)
+                          if not u.cleared)[:3]
+            text += f", which was completed around round {when}, so it has moved on"
+            if near:
+                text += "; open targets nearest to there: " + ", ".join(
+                    f"{i} ({d / speed:.0f} rounds away)" for d, i in near)
+        else:
+            text += f", which is still open; it has been on that target for at least {flown} rounds"
+            text += (f" (no point in the area is more than {self._longest_flight(targets, speed)} rounds from another, "
+                     "so it has probably arrived and is waiting)" if flown >= self._longest_flight(targets, speed) else "")
+        return text
+
+    @staticmethod
+    def _longest_flight(targets, speed):
+        pts = [(0.0, 0.0)] + [(t.north_m, t.east_m) for t in targets]
+        return math.ceil(max(math.dist(p, q) for p in pts for q in pts) / speed)
+
+    def _cover_prompt(self, targets, scene, questions, silent, rnd):
+        """In-flight coverage questions with the evidence spelled out (cover_commit)."""
+        known = self._known_with_findings(scene, targets)
+        loc, speed = scene["location"], max(float(scene["velocity"]), 1e-9)
+        claims, sources, _, _ = self._inputs(targets, scene, silent)
+        plans = {}
+        for key, t in claims.items():
+            if sources[key] == "convention":
+                plans.setdefault(int(str(key).split(":")[1]), []).append(t)
+        lines = [f"You are agent {self.me}. Round {rnd}. Drones fly {speed:.0f} m per round.",
+                 f"YOUR LOCATION: X={loc[0]:.0f}m, Y={loc[1]:.0f}m", "", "TEAMMATES YOU CAN HEAR:"]
+        heard = [j for j in sorted(self.active) if j not in silent]
+        for j in heard:
+            b = self.beliefs[j]
+            lines.append(f"  Agent {j}: " + ("idle" if b.target is None else f"flying to target {b.target}"))
+        if not heard:
+            lines.append("  none")
+        lines.append("\nSILENT TEAMMATES:")
+        for j in silent:
+            lines.append(f"  Agent {j}: {self._teammate_evidence(j, targets, rnd, speed, plans)}")
+        done = sorted((r, i) for i, (r, mine) in self.completed_seen.items() if not mine)
+        if done:
+            lines.append("\nTARGETS COMPLETED BY TEAMMATES (latest last): "
+                         + ", ".join(f"{i} (round {r})" for r, i in done[-6:]))
+        heading = Counter(self.beliefs[j].target for j in heard if self.beliefs[j].target is not None)
+        lines.append("\nOPEN TARGETS:")
+        for i, t in enumerate(targets):
+            if t.cleared:
+                continue
+            need = self.need_of(i, targets, known)
+            sure = "" if known(t) else " (estimated)"
+            lines.append(f"  Target {i}: X={t.north_m:.0f}m, Y={t.east_m:.0f}m, {math.dist(loc, t.get_location()):.0f} m "
+                         f"from you; needs {need} drone{'s' if need != 1 else ''}{sure}; {heading[i]} on the way that you "
+                         f"can hear")
+        lines.append("\nQUESTIONS (answer every one yes or no):")
+        for _, i in questions:
+            short = self.need_of(i, targets, known) - heading[i]
+            lines.append(f"  cover_{i}: are {'at least ' if short > 1 else ''}{short} of your silent teammates now heading to "
+                         f"or waiting at target {i}?")
+        return "\n".join(lines)
 
     def _node_prompt(self, targets, scene, questions, rnd):
         known = self._known_with_findings(scene, targets)
@@ -890,7 +1026,8 @@ class HybridPlanner:
                 kind = f"type unknown, estimated to need {self.type_beliefs[i][0]}"
             else:
                 kind = "type not observed"
-            text = (f"  Target {i}: X={t.north_m:.0f}m, Y={t.east_m:.0f}m, "
+            name = f" ({t.site_name})" if getattr(t, "site_name", "") else ""
+            text = (f"  Target {i}{name}: X={t.north_m:.0f}m, Y={t.east_m:.0f}m, "
                     f"{math.dist(loc, t.get_location()):.0f} m from you, {math.hypot(t.north_m, t.east_m):.0f} m "
                     f"from the base; {kind}")
             if i in heading:
@@ -910,6 +1047,15 @@ class HybridPlanner:
 
     def _brief_prompts(self, targets, scene, questions):
         """System and user prompt for the launch read: the brief and every site's position, nothing else."""
+        if any(getattr(targets[i], "site_name", "") for _, i in questions):
+            hint = ("<each kind of place, the drones it needs, and its site ids>" if self.cfg.brief_worksheet
+                    else "<one short sentence>")
+            system = BRIEF_SITES_SYSTEM_PROMPT.format(
+                worksheet=BRIEF_SITES_WORKSHEET if self.cfg.brief_worksheet else "", reason_hint=hint)
+            lines = ["OPERATOR'S BRIEF:", scene["brief"], "", "SITES:"]
+            lines += [f"  Site {i}: {targets[i].site_name}" for _, i in questions]
+            lines.append("\nHow many drones does each site need?")
+            return system, "\n".join(lines)
         worksheet = BRIEF_WORKSHEET if self.cfg.brief_worksheet else ""
         hint = ("<the site ids each group of the brief picks out>" if self.cfg.brief_worksheet
                 else "<one short sentence>")
@@ -931,6 +1077,8 @@ class HybridPlanner:
         if launch:
             system, user = self._brief_prompts(targets, scene, questions)
             self.launch_prompt = (system, user)     # kept so the caller can print the launch read once
+        elif self.cfg.cover_commit and all(kind == "cover" for kind, _ in questions):
+            system, user = COVER_SYSTEM_PROMPT, self._cover_prompt(targets, scene, questions, self.silent(), rnd)
         else:
             system, user = NODE_SYSTEM_PROMPT, self._node_prompt(targets, scene, questions, rnd)
         reply = ask_llm(system, user, "answers", [f"{kind}_{i}" for kind, i in questions])
@@ -970,7 +1118,7 @@ class HybridPlanner:
         can_ask = self.cfg.use_llm and ask_llm is not None and not all(t.cleared for t in targets)
 
         # Launch: the LLM reads the mission brief once and estimates the types of unknown-type targets
-        if can_ask and self.cfg.brief_mode == "llm" and not self.brief_read and scene.get("brief"):
+        if can_ask and self.cfg.stages != "during" and self.cfg.brief_mode == "llm" and not self.brief_read and scene.get("brief"):
             self.brief_read = True
             questions = [("type", i) for i in self._unknown_type_targets(targets, scene)]
             if questions:
@@ -978,7 +1126,7 @@ class HybridPlanner:
             self.prior_snapshot = {i: tb[0] for i, tb in self.type_beliefs.items()}
 
         # In flight: the framing's question about the blanks this drone cannot fill itself
-        if can_ask and silent:
+        if can_ask and silent and self.cfg.stages != "pre":
             if self.cfg.framing == "node":
                 questions = self._node_questions(agent_index, num_agents, targets, scene, silent)
                 if questions:

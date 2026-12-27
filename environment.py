@@ -96,6 +96,7 @@ class TargetLocation:
         self.scatter_pointer = None # A pointer to this target's associated scatter point on the map. Assigned in main.
         self.visited_by: int = -1   # last drone to visit
         self.visitors = set()       # every distinct drone that has ever visited
+        self.site_name = ""         # what the site is called ("sites" briefs only)
 
     # Alias so existing code that reads target.visited keeps working
     @property
@@ -187,6 +188,7 @@ class Environment:
     DEFAULT_WIND = (0.0, 0.0) # (North, East)
 
     BRIEF = "off"  # "zones": target types follow a zone rule that only a text brief describes (brief.py)
+                   # "sites": the same missions, but the sites have names and the brief describes kinds of places
 
     def __init__(self, scenario: int, center_lat: float, center_lon: float, area_size_m: float = 1000):
         self.center_lat = center_lat
@@ -212,7 +214,7 @@ class Environment:
                     TargetType.SEQUENTIAL: random.randint(2, 4),
                 })
                 self._spawn_vision_obstacles(1)
-                if self.BRIEF == "zones":
+                if self.BRIEF in ("zones", "sites"):
                     self._apply_type_rule()
 
         self.schedule = (Schedule.load(self.SCHEDULE, self.DEFAULT_WIND) if self.SCHEDULE else Schedule(default_wind=self.DEFAULT_WIND))
@@ -261,6 +263,8 @@ class Environment:
         (with a few exceptions), and write the brief."""
         import brief as brief_mod
         self.brief_rule, self.brief = brief_mod.apply_rule(self.target_locations, random)
+        if self.BRIEF == "sites":
+            self.brief_rule, self.brief = brief_mod.name_sites(self.target_locations, self.brief_rule)
 
     def has_line_of_sight(self, p1, p2) -> bool:
         return not any(o.blocks(p1, p2) for o in self.vision_obstacles)
