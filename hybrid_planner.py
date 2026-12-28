@@ -81,6 +81,8 @@ class HybridConfig:
     hold_cooldown: int = 30           # rounds a target stays set aside after a hold timeout
     stages: str = "both"              # which LLM stages run: "pre" (the launch brief read only), "during" (in-flight
                                       # coverage questions only; the brief is never read or shown) or "both"
+    cover_prompt: str = "timeline"     # "timeline": elapsed-time evidence, answered with a chance; "v1": yes/no (learned completions only)
+    cover_min_chance: int = 70         # timeline: a target counts as covered from this chance (percent) up
     cover_commit: bool = True         # in-flight coverage questions: only asked when there is some evidence about a
                                       # silent teammate, which the prompt lists, and answered yes or no. False: the
                                       # earlier question, which also allowed "unknown" and listed no evidence
@@ -88,6 +90,10 @@ class HybridConfig:
                                       # list the completed targets, and the coverage prompt says so
     brief_worksheet: bool = True      # launch brief read: the reply's "reason" field is used to list the sites at each
                                       # end the brief names before answering (written working, not thinking mode)
+
+    @property
+    def timeline(self):
+        return self.cover_commit and self.completion_learned and self.cover_prompt == "timeline"
 
     def __post_init__(self):
         for name, value, allowed in (("framing", self.framing, FRAMINGS), ("slot_rule", self.slot_rule, SLOT_RULES),
@@ -100,7 +106,7 @@ class HybridConfig:
         return (f"llm={int(self.use_llm)},msg={int(self.use_messages)},types={int(self.share_types)},"
                 f"ttl={self.belief_ttl},mttl={self.memory_ttl},stale={self.stale_fallback},frame={self.framing},"
                 f"slots={self.slot_rule},prior={self.brief_mode},hold={self.hold_timeout}/{self.hold_cooldown},sheet={int(self.brief_worksheet)},enc={self.encoding},"
-                f"stages={self.stages},commit={int(self.cover_commit)},learn={int(self.completion_learned)}"
+                f"stages={self.stages},commit={int(self.cover_commit)},cover={self.cover_prompt}{self.cover_min_chance if self.cover_prompt == 'timeline' else ''},learn={int(self.completion_learned)}"
                 f"{'' if self.message_max_chars is None else f',fit={self.message_max_chars}'}")
 
 
@@ -381,6 +387,30 @@ First use "reason" to say, in a sentence or two, where each silent teammate most
 Reply with a single JSON object and nothing else:
 {"reason": "<where each silent teammate most likely is>", "answers": {"<question id>": "<yes or no>"}}
 Answer every question listed.
+"""
+
+
+# The same question with the passage of time worked out for the LLM, answered with a chance (cover_prompt "timeline")
+TIMELINE_SYSTEM_PROMPT = """
+You are one drone in a team of drones on a mission. Communication drops out, so you often cannot hear some teammates, and you only learn that a target is complete if you were there or a teammate told you.
+A route planner chooses your actions. For each target in question, estimate the chance that it is TAKEN CARE OF without you, meaning either
+- it is already complete, even though nobody has told you, or
+- enough of your silent teammates are flying to it or waiting at it right now.
+
+Think about what your teammates have done SINCE you last heard from them. Old news is only a starting point:
+- Teammates do not stop while they are silent. A drone flies to a target, finishes it, and goes on to another one, usually a near one. That takes about 10 to 15 rounds per target. A teammate last heard 40 rounds ago is probably not at the target it named then: it has finished that target and two or three more.
+- A target that needs one drone is complete as soon as one drone reaches it. If a teammate had plenty of time to get there, it is probably complete.
+- A target that needs several drones takes much longer, because the drones have to find each other or come one after another. It is taken care of less often.
+- Drones go to targets with a deadline first. A target whose deadline is near or has passed was probably handled, if teammates had the time to reach it.
+- If no silent teammate had time to reach the target since its last news, it is probably not complete, unless that teammate named it as its goal.
+- Teammates also know the targets listed here and divide them among themselves, so a target far from you and near to them is more likely theirs.
+
+Both mistakes cost time: too high a chance leaves the target unattended, too low a chance sends you on a wasted flight.
+
+First use "reason" to say, for each silent teammate in a few words, which targets it has probably finished since its last news and where it is now. Then give the chances. They must agree with your reason.
+Reply with a single JSON object and nothing else:
+{"reason": "<for each silent teammate: probably finished ..., now at ...>", "answers": {"<question id>": "<10, 30, 50, 70 or 90>"}}
+10 = almost certainly not taken care of, 30 = probably not, 50 = cannot tell, 70 = probably, 90 = almost certainly. Answer every question listed.
 """
 
 
@@ -1045,6 +1075,70 @@ class HybridPlanner:
                          f"or waiting at target {i}{', or is it already complete' if self.cfg.completion_learned else ''}?")
         return "\n".join(lines)
 
+    def _timeline_prompt(self, targets, scene, questions, silent, rnd):
+        """Coverage questions with the time each silent teammate has had, worked out per target (cover_prompt timeline)."""
+        known = self._known_with_findings(scene, targets)
+        loc, speed = scene["location"], max(float(scene["velocity"]), 1e-9)
+        deadlines = scene.get("deadlines") or {}
+        place = lambda i: (targets[i].north_m, targets[i].east_m)
+        lines = [f"You are agent {self.me}. It is round {rnd}. Drones fly {speed:.0f} m per round.", "", "TEAMMATES YOU CAN HEAR:"]
+        heard = [j for j in sorted(self.active) if j not in silent]
+        for j in heard:
+            b = self.beliefs.get(j)
+            lines.append(f"  Agent {j}: " + ("between targets" if b is None else "idle" if b.target is None else f"flying to target {b.target}"))
+        if not heard:
+            lines.append("  none")
+        lines.append("\nSILENT TEAMMATES:")
+        start = {}                                  # teammate -> (position at its last news, rounds since)
+        for j in silent:
+            lk = self.last_known.get(j)
+            if lk is None:
+                start[j] = ((0.0, 0.0), rnd)
+                lines.append(f"  Agent {j}: nothing heard since it left the base {rnd} rounds ago")
+                continue
+            ago = rnd - lk.round
+            start[j] = (place(lk.target) if lk.target is not None else (0.0, 0.0), ago)
+            if lk.target is None:
+                lines.append(f"  Agent {j}: last heard {ago} rounds ago, not flying to any target then")
+            else:
+                lines.append(f"  Agent {j}: last heard {ago} rounds ago, when it was flying to target {lk.target}"
+                             + (" (complete now)" if targets[lk.target].cleared else ""))
+        done = sorted((r, i) for i, (r, _) in self.completed_seen.items())
+        lines.append("\nTARGETS YOU KNOW ARE COMPLETE: " + (", ".join(f"{i} (learned in round {r})" for r, i in done) or "none"))
+        heading = Counter(self.beliefs[j].target for j in heard if j in self.beliefs and self.beliefs[j].target is not None)
+
+        def describe(i):
+            need = self.need_of(i, targets, known)
+            text = f"needs {need} drone{'s' if need != 1 else ''}{'' if known(targets[i]) else ' (estimated)'}"
+            if heading[i]:
+                text += f", {heading[i]} that you can hear on the way"
+            if i in deadlines:
+                left = deadlines[i] - rnd
+                text += f", deadline round {deadlines[i]} ({f'in {left} rounds' if left > 0 else 'now' if left == 0 else f'{-left} rounds ago'})"
+            return text
+
+        asked = [i for _, i in questions]
+        others = [i for i, t in enumerate(targets) if not t.cleared and i not in asked]
+        if others:
+            lines.append("\nOTHER TARGETS NOT KNOWN TO BE COMPLETE:")
+            lines += [f"  Target {i}: {describe(i)}" for i in others]
+        lines.append("\nQUESTIONS (what is the chance that each target is taken care of without you?):")
+        for i in asked:
+            here = targets[i].get_location()
+            lines.append(f"  cover_{i}: target {i}, {describe(i)}; {math.dist(loc, here) / speed:.0f} rounds from you")
+            for j in silent:
+                origin, ago = start[j]
+                fly = math.ceil(math.dist(origin, place(i)) / speed)
+                lk = self.last_known.get(j)
+                if lk is not None and lk.target == i:
+                    text = f"named this target {ago} rounds ago" + ("; it has surely arrived since" if ago >= self._longest_flight(targets, speed) else "")
+                elif ago >= fly:
+                    text = f"could have reached it {ago - fly} rounds ago ({fly} rounds from its last news)"
+                else:
+                    text = f"cannot have reached it yet ({fly} rounds from its last news, {ago} rounds passed)"
+                lines.append(f"      Agent {j}: {text}")
+        return "\n".join(lines)
+
     def _node_prompt(self, targets, scene, questions, rnd):
         known = self._known_with_findings(scene, targets)
         loc, speed = scene["location"], scene["velocity"]
@@ -1143,6 +1237,9 @@ class HybridPlanner:
         if launch:
             system, user = self._brief_prompts(targets, scene, questions)
             self.launch_prompt = (system, user)     # kept so the caller can print the launch read once
+        elif self.cfg.timeline and all(kind == "cover" for kind, _ in questions):
+            system = TIMELINE_SYSTEM_PROMPT
+            user = self._timeline_prompt(targets, scene, questions, self.silent(), rnd)
         elif self.cfg.cover_commit and all(kind == "cover" for kind, _ in questions):
             system = COVER_SYSTEM_PROMPT + (COVER_LEARNED_NOTE if self.cfg.completion_learned else "")
             user = self._cover_prompt(targets, scene, questions, self.silent(), rnd)
@@ -1156,7 +1253,7 @@ class HybridPlanner:
         for kind, i in questions:
             raw = str(answers.get(f"{kind}_{i}", "")).strip().lower()
             if kind == "cover":
-                value = {"yes": True, "no": False}.get(raw)
+                value = (int(raw) >= self.cfg.cover_min_chance if raw.isdigit() else None) if self.cfg.timeline else {"yes": True, "no": False}.get(raw)
                 if value is not None and not targets[i].cleared:
                     self.coverage[i] = Judgment(value, rnd)
             else:

@@ -3,6 +3,8 @@
 #
 #   bash run_experiment.sh pilot        20 missions at q = 0, 0.4, 1
 #   bash run_experiment.sh full         100 missions at q = 0, 0.2, 0.4, 0.6, 0.8, 1
+#   bash run_experiment.sh during       does the during-mission LLM help? SPARTAN with and without it, 100 NEW missions
+#                                       (seeds_during.txt) at q = 0.2, 0.4, 0.6; learned completions
 #   bash run_experiment.sh nollm-full   only the two planners that need no LLM (no GPU); nollm-pilot likewise
 #
 # COMPLETIONS decides how a UAV finds out that a task is complete:
@@ -22,16 +24,18 @@ MODE=${1:-pilot}
 PARALLEL=${PARALLEL:-20}
 OUTAGE_ROUNDS=${OUTAGE_ROUNDS:-20}
 BRIEF=${BRIEF:-sites}
+SEEDS=seeds_100.txt
+if [ "$MODE" = during ]; then COMPLETIONS=${COMPLETIONS:-learned}; METHODS=${METHODS:-"spartan spartan_pre"}; SEEDS=seeds_during.txt; fi
 COMPLETIONS=${COMPLETIONS:-instant}
 METHODS=${METHODS:-"htn htn_oracle llm spartan spartan_pre spartan_during"}
-SEEDS=seeds_100.txt
 case "$MODE" in
   nollm-*) METHODS="htn htn_oracle"; MODE=${MODE#nollm-} ;;
 esac
 case "$MODE" in
   pilot) QS="0.0 0.4 1.0"; RUNS=20 ;;
   full)  QS="0.0 0.2 0.4 0.6 0.8 1.0"; RUNS=100 ;;
-  *) echo "usage: bash run_experiment.sh pilot|full|nollm-pilot|nollm-full"; exit 2 ;;
+  during) QS="0.4 0.2 0.6"; RUNS=100 ;;
+  *) echo "usage: bash run_experiment.sh pilot|full|during|nollm-pilot|nollm-full"; exit 2 ;;
 esac
 RESULTS=${RESULTS:-$(cd .. && pwd)/results/bursty_${MODE}_$COMPLETIONS}
 export LOG_DIR=$RESULTS

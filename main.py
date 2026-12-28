@@ -534,6 +534,7 @@ def parse_args():
     parser.add_argument("--llm-stages", choices=["both", "pre", "during"], default=None,
                         help="hybrid: which LLM stages run. pre = only the brief read at launch; during = only the "
                              "in-flight coverage questions, without the brief (HYBRID_LLM_STAGES)")
+    parser.add_argument("--cover-prompt", choices=["timeline", "v1"], default=None, help="wording of the in-flight coverage questions")
     parser.add_argument("--cover-commit", choices=["on", "off"], default=None,
                         help="hybrid: coverage questions list the evidence and must be answered yes or no (on), or the "
                              "earlier question that allowed 'unknown' (off)")
@@ -696,6 +697,8 @@ def apply_agent_settings(args):
         agent_mod.COMPLETION_KNOWLEDGE = args.completion_knowledge
     if args.llm_stages is not None:
         agent_mod.HYBRID_LLM_STAGES = args.llm_stages
+    if args.cover_prompt is not None:
+        agent_mod.HYBRID_COVER_PROMPT = args.cover_prompt
     if args.cover_commit is not None:
         agent_mod.HYBRID_COVER_COMMIT = args.cover_commit == "on"
     if args.llm_framing is not None:

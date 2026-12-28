@@ -110,6 +110,9 @@ HYBRID_LLM_STAGES = "both"            # which LLM stages SPARTAN runs: "both", "
                                       # "during" (only the in-flight coverage questions; the brief is never used)
 HYBRID_COVER_COMMIT = True            # in-flight coverage questions list the evidence and must be answered yes or no;
                                       # False: the earlier question, which allowed "unknown"
+HYBRID_COVER_PROMPT = "timeline"       # in-flight coverage questions (learned completions): "timeline" works out what silent teammates
+                                       # had time for and asks for a chance; "v1" is the earlier yes/no question
+HYBRID_COVER_MIN_CHANCE = 70           # timeline: a target counts as covered from this chance (percent) up
 HYBRID_USE_MESSAGES = True            # read and send codebook messages (claim(T), type(T,K), idle)
 HYBRID_SHARE_TYPES = True             # include type(T,K) findings in messages and accept them from teammates
 HYBRID_BELIEF_TTL = 10                # rounds before an LLM belief lapses
@@ -365,6 +368,8 @@ class OutageChannel:
 def build_node_schema(ids):
     """Reply schema for node-level questions: cover_T -> yes/no(/unknown), type_T -> 1/2/3/unknown."""
     cover = ["yes", "no"] if HYBRID_COVER_COMMIT and all(q.startswith("cover_") for q in ids) else ["yes", "no", "unknown"]
+    if HYBRID_COVER_COMMIT and HYBRID_COVER_PROMPT == "timeline" and COMPLETION_KNOWLEDGE == "learned" and all(q.startswith("cover_") for q in ids):
+        cover = ["10", "30", "50", "70", "90"]
     return {
         "type": "object",
         "properties": {
@@ -615,7 +620,7 @@ class Agent:
             node_max_probes=NODE_MAX_PROBES,
             probe_budget_s=NODE_PROBE_BUDGET_S,
             stages=HYBRID_LLM_STAGES,
-            cover_commit=HYBRID_COVER_COMMIT,
+            cover_commit=HYBRID_COVER_COMMIT, cover_prompt=HYBRID_COVER_PROMPT, cover_min_chance=HYBRID_COVER_MIN_CHANCE,
             completion_learned=COMPLETION_KNOWLEDGE == "learned",
             hold_timeout=HOLD_TIMEOUT_ROUNDS,
             hold_cooldown=HOLD_COOLDOWN_ROUNDS,
@@ -1608,6 +1613,8 @@ class AgentHandler:
             kind, _, num = str(key).partition("_")
             t = int(num) if num.isdigit() else -1
             said = str(val).strip().lower()
+            if kind == "cover" and said.isdigit():
+                said = "yes" if int(said) >= HYBRID_COVER_MIN_CHANCE else "no"
             if kind not in ("cover", "type") or not 0 <= t < len(targets):
                 parts.append(paint("33", entry + " (invalid)"))
             elif said == "unknown":
