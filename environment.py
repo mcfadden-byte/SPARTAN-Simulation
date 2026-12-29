@@ -96,6 +96,11 @@ class TargetLocation:
         self.scatter_pointer = None # A pointer to this target's associated scatter point on the map. Assigned in main.
         self.visited_by: int = -1   # last drone to visit
         self.visitors = set()       # every distinct drone that has ever visited
+        # On-site work (Environment.WORK_ROUNDS):
+        self.seen = set()           # drones that have worked or waited here, and so know what kind of task it is
+        self.progress = {}          # drone -> rounds of its own work done here (Exclusive, Sequential)
+        self.joint_progress = 0     # rounds two drones have worked here together (Joint)
+        self.redone_rounds = 0      # drone-rounds of work done after the task was already complete
         self.site_name = ""         # what the site is called ("sites" briefs only)
 
     # Alias so existing code that reads target.visited keeps working
@@ -187,6 +192,12 @@ class Environment:
     
     DEFAULT_WIND = (0.0, 0.0) # (North, East)
 
+    WORK_ROUNDS = 0   # 0: a task is served by arriving, and an arriving drone sees whether it is complete.
+                      # W > 0: serving a task takes W rounds of work on site (a survey) and leaves no visible trace. A drone
+                      # knows a task is complete only if it finished it itself or a teammate told it; one that does not know
+                      # does the whole job again. Joint: two drones must work together for W rounds. Sequential: three
+                      # drones each work W rounds. Needs COMPLETION_KNOWLEDGE "learned".
+
     BRIEF = "off"  # "zones": target types follow a zone rule that only a text brief describes (brief.py)
                    # "sites": the same missions, but the sites have names and the brief describes kinds of places
 
@@ -269,7 +280,44 @@ class Environment:
     def has_line_of_sight(self, p1, p2) -> bool:
         return not any(o.blocks(p1, p2) for o in self.vision_obstacles)
 
+    def _work(self, agents):
+        """One round of on-site work (WORK_ROUNDS). Only a drone that chose the target works there, and it learns that
+        the task is complete only by finishing it."""
+        for i, target in enumerate(self.target_locations):
+            here = [a for a in agents if a.target_index == i and i not in a.known_done
+                    and geo.point_distance(a.location, target.get_location()) < VISIT_RADIUS_METERS]
+            if not here:
+                continue
+            target.seen.update(a.agent_index for a in here)
+            target.visited_by = here[-1].agent_index
+            if target.target_type == TargetType.JOINT:
+                if len(here) >= 2:
+                    target.redone_rounds += len(here) if target.cleared else 0
+                    target.joint_progress += 1
+                    if target.joint_progress >= self.WORK_ROUNDS:
+                        target.cleared, target.joint_progress = True, 0
+                        target.visitors.update(a.agent_index for a in here)
+                        for a in here:
+                            a.known_done.add(i)
+                continue
+            for a in here:
+                me = a.agent_index
+                if me in target.visitors:
+                    continue
+                target.redone_rounds += int(target.cleared)
+                target.progress[me] = target.progress.get(me, 0) + 1
+                if target.progress[me] >= self.WORK_ROUNDS:
+                    target.visitors.add(me)
+                    if target.target_type == TargetType.EXCLUSIVE:
+                        target.cleared = True
+                        a.known_done.add(i)
+                    elif len(target.visitors) >= REQUIRED_DRONES[TargetType.SEQUENTIAL]:
+                        target.cleared = True       # the last drone does not know that it was the last
+
     def check_visits(self, agents):
+        if self.WORK_ROUNDS:
+            self._work(agents)
+            return
         for target in self.target_locations:
             in_range = [
                 agent.agent_index for agent in agents

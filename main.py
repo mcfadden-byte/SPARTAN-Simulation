@@ -27,6 +27,7 @@ import rule_baseline
 import utils_geometry as geo
 from agent import MAX_ROUNDS, AgentHandler, DroneParams
 from environment import Environment, TargetType
+from htn_hierarchical import _fast_library
 
 RECORD = False                  # default for --record / --no-record
 RECORD_DIR = os.environ.get("LOG_DIR", ".")   # default for --record-dir
@@ -107,7 +108,9 @@ class Simulation:
                 print("STILL NOT SUCCESSFUL!")
                 return False
             case 1:
-                if self.check_all_agents_home() and self.check_all_targets_visited():
+                # With on-site work the mission ends with its last task: a drone out of contact cannot find out that all
+                # is done, so waiting for everyone to come home would measure something else.
+                if self.check_all_targets_visited() and (Environment.WORK_ROUNDS or self.check_all_agents_home()):
                     print(f"SUCCESS! Completed in {self.handler.num_rounds} rounds.\n")
                     return True
                 print(f"STILL NOT SUCCESSFUL! (round {self.handler.num_rounds})\n")
@@ -414,7 +417,9 @@ def _run_worker(task):
         sim.init_handler()
         sim.handler.seed = seed
 
-        if "optimal" in _SHARED:          # seeded batch: the scenario is the same, so reuse the reference results
+        if Environment.WORK_ROUNDS:       # both references assume that a task is served by arriving
+            optimal = rule = None
+        elif "optimal" in _SHARED:          # seeded batch: the scenario is the same, so reuse the reference results
             optimal, rule = _SHARED["optimal"], _SHARED["rule"]
         else:
             optimal = sim.find_optimal()
@@ -452,7 +457,8 @@ def run_batch(run_seeds, parallel, session):
         random.seed(run_seeds[0])
     sim = Simulation(SCENARIO, CENTER_LAT, CENTER_LON, AREA_SIZE_M)
     sim.init_scenario()
-    if same_scenario:
+    _fast_library()                      # compile the planner's search once, for every worker
+    if same_scenario and not Environment.WORK_ROUNDS:
         sim.init_handler()
         _SHARED["optimal"] = sim.find_optimal()
         _SHARED["rule"] = rule_baseline.evaluate(sim.environment, sim.handler.drone_params, trials=50, type_visibility=agent_mod.TARGET_TYPE_VISIBILITY)
@@ -534,7 +540,12 @@ def parse_args():
     parser.add_argument("--llm-stages", choices=["both", "pre", "during"], default=None,
                         help="hybrid: which LLM stages run. pre = only the brief read at launch; during = only the "
                              "in-flight coverage questions, without the brief (HYBRID_LLM_STAGES)")
-    parser.add_argument("--cover-prompt", choices=["timeline", "v1"], default=None, help="wording of the in-flight coverage questions")
+    parser.add_argument("--cover-prompt", choices=["timeline", "v1", "examples", "never"], default=None,
+                        help="in-flight coverage questions: wording, or never = no LLM, always 'not covered' (HYBRID_COVER_PROMPT)")
+    parser.add_argument("--cover-min-chance", type=int, default=None,
+                        help="chance (percent) from which a target counts as covered (HYBRID_COVER_MIN_CHANCE)")
+    parser.add_argument("--work-rounds", type=int, default=None,
+                        help="rounds of on-site work per task, leaving no visible trace; 0 = served by arriving (Environment.WORK_ROUNDS)")
     parser.add_argument("--cover-commit", choices=["on", "off"], default=None,
                         help="hybrid: coverage questions list the evidence and must be answered yes or no (on), or the "
                              "earlier question that allowed 'unknown' (off)")
@@ -699,6 +710,10 @@ def apply_agent_settings(args):
         agent_mod.HYBRID_LLM_STAGES = args.llm_stages
     if args.cover_prompt is not None:
         agent_mod.HYBRID_COVER_PROMPT = args.cover_prompt
+    if args.cover_min_chance is not None:
+        agent_mod.HYBRID_COVER_MIN_CHANCE = args.cover_min_chance
+    if args.work_rounds is not None:
+        Environment.WORK_ROUNDS = args.work_rounds
     if args.cover_commit is not None:
         agent_mod.HYBRID_COVER_COMMIT = args.cover_commit == "on"
     if args.llm_framing is not None:
@@ -735,7 +750,8 @@ def apply_agent_settings(args):
         print("NOTE: with type visibility 'all' every type is already known, so the mission brief changes nothing.")
     print(f"Method: {agent_mod.method_label()} | channel={agent_mod.CHANNEL}"
           + (f", mean outage {agent_mod.OUTAGE_ROUNDS:g} rounds" if agent_mod.CHANNEL == "bursty" else "")
-          + f" | completed targets: {agent_mod.COMPLETION_KNOWLEDGE}")
+          + f" | completed targets: {agent_mod.COMPLETION_KNOWLEDGE}"
+          + (f" | on-site work: {Environment.WORK_ROUNDS} rounds, no visible trace" if Environment.WORK_ROUNDS else ""))
     print(f"Settings: planner={agent_mod.PLANNER_MODE}, htn_backend={agent_mod.HTN_BACKEND}, "
           f"llm_framing={agent_mod.HYBRID_LLM_FRAMING}, "
           f"comms_quality={DRONE_OVERRIDES.get('comms_quality', DroneParams().comms_quality)}")

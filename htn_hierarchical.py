@@ -31,7 +31,12 @@ The blanks of the tree are filled from outside (see hybrid_planner.py):
 plan() has the same interface and return values as AStarHTNPlanner.plan, so it is a drop-in backend.
 The decomposition of the last plan is kept as an indented tree in `last_tree`.
 """
+import ctypes
 import math
+import os
+import shutil
+import subprocess
+import tempfile
 from collections import Counter, namedtuple
 
 from environment import REQUIRED_DRONES
@@ -45,6 +50,37 @@ from htn_planner import (
 # pos: "cur" | target index | "home"; cost: the objective (rounds elapsed + deadline penalties);
 # time: rounds elapsed; energy: battery left, in rounds of flight (math.inf with no battery constraint)
 State = namedtuple("State", "pos cost time energy")
+
+
+# ---------------------------------------------------------------------------
+# The same search in C (fast_search.c), compiled on first use; the Python engine below is the fallback
+# ---------------------------------------------------------------------------
+FAST_SEARCH = os.environ.get("FAST_SEARCH", "1") != "0"   # 0: always use the Python search
+FAST_NODES_PER_SECOND = 1_000_000                         # the time budget becomes this many nodes per second allowed
+_fast = None
+
+
+def _fast_library():
+    """The compiled search, or None if it is switched off or there is no C compiler."""
+    global _fast
+    if _fast is None:
+        _fast = False
+        compiler = next((c for c in ("cc", "gcc", "clang") if shutil.which(c)), None)
+        if FAST_SEARCH and compiler:
+            try:
+                folder = tempfile.mkdtemp(prefix="spartan_")
+                lib = os.path.join(folder, "fast_search.so")
+                source = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fast_search.c")
+                subprocess.run([compiler, "-O2", "-shared", "-fPIC", "-o", lib, source, "-lm"], check=True, capture_output=True)
+                fn = ctypes.CDLL(lib).solve
+                shutil.rmtree(folder, ignore_errors=True)       # stays loaded
+                arr, num = ctypes.POINTER(ctypes.c_double), ctypes.c_double
+                fn.argtypes = [ctypes.c_int, arr, arr, arr, arr, num, num, num, num, num, num, ctypes.c_int, ctypes.c_long,
+                               ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_long)]
+                _fast = fn
+            except (OSError, subprocess.CalledProcessError, AttributeError) as e:
+                print(f"NOTE: fast_search.c could not be compiled ({e}); using the slower Python search.")
+    return _fast or None
 
 
 # ---------------------------------------------------------------------------
@@ -177,14 +213,14 @@ def render_tree(node, depth=0):
 # ---------------------------------------------------------------------------
 def build_domain(open_targets, kind, partner_at, visited_by_me, dist, hold_cost, horizon,
                  battery_full=math.inf, recharge_rounds=0.0, airtime_drain=False,
-                 deadlines=None, now=0, deadline_weight=0.0):
-    """kind: target -> 1, 2, 3 or None (unknown). partner_at: targets a teammate is believed to be at.
+                 deadlines=None, now=0, deadline_weight=0.0, service=None):
+    """service: target -> rounds of work left for this drone there (absent: 1). kind: target -> 1, 2, 3 or None (unknown). partner_at: targets a teammate is believed to be at.
     dist(a, b): travel time in rounds between "cur", "home" and target indices.
     battery_full: a full charge in rounds of flight (inf = no battery constraint). recharge_rounds: rounds to charge
     from empty to full (charging time is proportional to the energy put back). airtime_drain: hovering at a target
     drains the battery as fast as flying. deadlines: target -> round by which it should be complete; now: the
     current round."""
-    deadlines = deadlines or {}
+    deadlines, service = deadlines or {}, service or {}
 
     # -- compound task: mission(rem) ------------------------------------------------------------
     def finish(state, rem):
@@ -242,10 +278,11 @@ def build_domain(open_targets, kind, partner_at, visited_by_me, dist, hold_cost,
             return None
         return State(t, state.cost + d, time_, energy)
 
-    def at_target(c):
+    def at_target(extra):
         def op(state, t):
             if state.pos != t:
                 return None
+            c = service.get(t, 1.0) + extra
             time_ = state.time + c
             energy = state.energy - c if airtime_drain else state.energy
             if energy < dist(t, "home"):
@@ -274,19 +311,19 @@ def build_domain(open_targets, kind, partner_at, visited_by_me, dist, hold_cost,
 
     operators = {
         "fly_to": fly_to,
-        "clear": at_target(1.0),
-        "join": at_target(1.0),
-        "hold": at_target(hold_cost),
-        "visit": at_target(1.0),
-        "scout": at_target(1.0),
+        "clear": at_target(0.0),
+        "join": at_target(0.0),
+        "hold": at_target(hold_cost - 1.0),
+        "visit": at_target(0.0),
+        "scout": at_target(0.0),
         "return_home": return_home,
         "recharge": recharge,
     }
 
     # Admissible bound: each pending target costs at least its cheapest incoming flight plus one service step
-    service = min(1.0, hold_cost)
+    wait = min(0.0, hold_cost - 1.0)
     nodes = ["cur"] + list(open_targets)
-    min_in = {t: min((dist(u, t) for u in nodes if u != t), default=0.0) + service for t in open_targets}
+    min_in = {t: min((dist(u, t) for u in nodes if u != t), default=0.0) + service.get(t, 1.0) + wait for t in open_targets}
 
     def heuristic(state, tasks):
         h = 0.0
@@ -374,11 +411,17 @@ class HierarchicalHTNPlanner(_BudgetedPlanner):
                 return "RECHARGE", None
         deadlines = {i: d for i, d in (scene.get("deadlines") or {}).items() if i in pos}
 
+        service = {i: float(r) for i, r in (scene.get("service") or {}).items() if i in pos}
+        fast = _fast_library()
+        if fast is not None and len(open_targets) <= 32:
+            return self._plan_fast(fast, open_targets, kind, set(predicted.values()), dist, horizon, energy, full, scene,
+                                   deadlines, service)
+
         methods, operators, heuristic = build_domain(
             open_targets, kind, set(predicted.values()), visited_by_me, dist, self.hold_cost, horizon,
             battery_full=full, recharge_rounds=scene.get("recharge_rounds", 0.0),
             airtime_drain=scene.get("battery_drain") == "airtime",
-            deadlines=deadlines, now=scene.get("round", 0), deadline_weight=self.deadline_weight)
+            deadlines=deadlines, now=scene.get("round", 0), deadline_weight=self.deadline_weight, service=service)
         solver = HTNSolver(methods, operators, heuristic, check_budget=self._remaining)
         root = ("mission", frozenset(open_targets))
         try:
@@ -395,3 +438,33 @@ class HierarchicalHTNPlanner(_BudgetedPlanner):
         if first[0] == "recharge":
             return "RECHARGE", None
         return "FLY", first[1]
+
+    def _plan_fast(self, fn, open_targets, kind, partner_at, dist, horizon, energy, full, scene, deadlines, service):
+        n, nodes = len(open_targets), list(open_targets) + ["cur", "home"]
+        array = lambda values: (ctypes.c_double * len(values))(*values)
+        work = [service.get(t, 1.0) + (self.hold_cost - 1.0 if kind[t] == 2 and t not in partner_at else 0.0)
+                for t in open_targets]
+        starts = ["cur"] + list(open_targets)
+        bound = [min((dist(u, t) for u in starts if u != t), default=0.0) + c for t, c in zip(open_targets, work)]
+        out, expanded = (ctypes.c_int * (2 * n + 4))(), ctypes.c_long()
+        limit = max(1000, int(self.time_budget * FAST_NODES_PER_SECOND))
+        k = fn(n, array([dist(a, b) for a in nodes for b in nodes]), array(work),
+               array([float(deadlines.get(t, 1e18)) for t in open_targets]), array(bound), horizon, energy, full,
+               float(scene.get("recharge_rounds", 0.0)), float(scene.get("round", 0)), float(self.deadline_weight),
+               int(scene.get("battery_drain") == "airtime"), limit, out, ctypes.byref(expanded))
+        self.expanded = expanded.value
+        if k == -2:
+            raise PlanningBudgetExceeded(f"no plan within {limit} search nodes")
+        if k < 0:
+            raise PlanningFailed("no decomposition satisfies the constraints")
+        verb = {1: "clear", 2: "hold", 3: "visit", None: "scout"}
+        steps = []
+        for x in out[:k]:
+            if x < 0:
+                steps.append("recharge()")
+            else:
+                t = open_targets[x]
+                steps += [f"fly_to({t})", f"{'join' if kind[t] == 2 and t in partner_at else verb[kind[t]]}({t})"]
+        self.last_plan = steps + ["return_home()"]
+        self.last_tree = "plan: " + ", ".join(self.last_plan)
+        return ("RECHARGE", None) if out[0] < 0 else ("FLY", open_targets[out[0]])

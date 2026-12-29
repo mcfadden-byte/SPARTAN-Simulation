@@ -112,7 +112,9 @@ HYBRID_COVER_COMMIT = True            # in-flight coverage questions list the ev
                                       # False: the earlier question, which allowed "unknown"
 HYBRID_COVER_PROMPT = "timeline"       # in-flight coverage questions (learned completions): "timeline" works out what silent teammates
                                        # had time for and asks for a chance; "v1" is the earlier yes/no question
-HYBRID_COVER_MIN_CHANCE = 70           # timeline: a target counts as covered from this chance (percent) up
+                                       # "examples": one target per call after solved examples (coverage_examples_W.json),
+                                       # deciding by the model's own probability of "yes"; "never": no LLM, always "no" (control)
+HYBRID_COVER_MIN_CHANCE = 60           # timeline, examples: a target counts as covered from this chance (percent) up
 HYBRID_USE_MESSAGES = True            # read and send codebook messages (claim(T), type(T,K), idle)
 HYBRID_SHARE_TYPES = True             # include type(T,K) findings in messages and accept them from teammates
 HYBRID_BELIEF_TTL = 10                # rounds before an LLM belief lapses
@@ -175,6 +177,7 @@ BATTERY_DRAIN = "distance"     # "distance": only flying drains the battery | "a
 BATTERY_RECHARGE_ROUNDS = 10   # rounds to charge from empty to full at the base (proportional to the charge put back);
                                # a drone that runs out of battery away from the base is lost for the rest of the mission
 DEADLINE_FRACTION = 1 / 3      # share of the targets (at least one) that get a deadline; 0 = no deadlines
+WORK_DEADLINE_ROUNDS = (3, 6)   # with on-site work (Environment.WORK_ROUNDS = W) the range is moved by 3W and 6W: 60-120 at W = 10
 DEADLINE_ROUNDS = (30, 60)     # each deadline is a round drawn uniformly from this range (inclusive); a task completed
                                # after its deadline must still be completed, and counts as a missed deadline
 DEADLINE_WEIGHT = 5.0          # HTN/hybrid: plan cost of finishing a task one round late, in rounds of mission time
@@ -297,10 +300,24 @@ def resolve_type_prior():
     return "llm" if uses_hybrid_pipeline() and HYBRID_USE_LLM and PLANNER_MODE != "htn" else "none"
 
 
+_coverage_examples = {}
+
+
+def coverage_examples():
+    """The solved examples shown before each coverage question (HYBRID_COVER_PROMPT "examples"), made by
+    make_coverage_examples.py from missions that are not used in any experiment."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), f"coverage_examples_{Environment.WORK_ROUNDS}.json")
+    if path not in _coverage_examples:
+        with open(path) as f:
+            _coverage_examples[path] = [(x["case"], x["answer"]) for x in json.load(f)["examples"]]
+    return _coverage_examples[path]
+
+
 def method_label():
     """Name of the method being run, for the summary log."""
     if PLANNER_MODE == "hybrid":
-        return "spartan" + {"both": "", "pre": "_pre", "during": "_during"}[HYBRID_LLM_STAGES]
+        rule = "_rule" if HYBRID_COVER_PROMPT == "never" and HYBRID_LLM_STAGES != "pre" else ""
+        return "spartan" + {"both": "", "pre": "_pre", "during": "_during"}[HYBRID_LLM_STAGES] + rule
     if PLANNER_MODE == "htn" and resolve_type_prior() != "none":
         return f"htn_{resolve_type_prior()}"
     return PLANNER_MODE
@@ -480,9 +497,10 @@ def type_is_known(target, agent_index, mode=None):
     mode = mode or TARGET_TYPE_VISIBILITY
     if mode == "all":
         return True
+    visitors = target.seen if Environment.WORK_ROUNDS else target.visitors
     if mode == "any_visit":
-        return bool(target.visitors)
-    return agent_index in target.visitors
+        return bool(visitors)
+    return agent_index in visitors
 
 def compute_velocity(agent, environment, wind):
     """One round of velocity: motion toward the target plus wind.
@@ -535,7 +553,7 @@ def make_deadlines(targets):
     key = ";".join(f"{t.north_m:.3f},{t.east_m:.3f}" for t in targets)
     rng = random.Random(int(hashlib.sha256(key.encode()).hexdigest()[:16], 16))
     count = max(1, round(DEADLINE_FRACTION * len(targets)))
-    lo, hi = DEADLINE_ROUNDS
+    lo, hi = (d + k * Environment.WORK_ROUNDS for d, k in zip(DEADLINE_ROUNDS, WORK_DEADLINE_ROUNDS))
     return {i: rng.randint(lo, hi) for i in sorted(rng.sample(range(len(targets)), count))}
 
 
@@ -621,6 +639,7 @@ class Agent:
             probe_budget_s=NODE_PROBE_BUDGET_S,
             stages=HYBRID_LLM_STAGES,
             cover_commit=HYBRID_COVER_COMMIT, cover_prompt=HYBRID_COVER_PROMPT, cover_min_chance=HYBRID_COVER_MIN_CHANCE,
+            work_rounds=Environment.WORK_ROUNDS,
             completion_learned=COMPLETION_KNOWLEDGE == "learned",
             hold_timeout=HOLD_TIMEOUT_ROUNDS,
             hold_cooldown=HOLD_COOLDOWN_ROUNDS,
@@ -772,6 +791,45 @@ class Agent:
             self.recent = self.recent[-2 * HISTORY_TURNS:]
         return f"<think>{reasoning}</think>{content}" if reasoning else content
 
+    def query_yesno(self, system_prompt, message, examples):
+        """The model's probability of answering yes to one question, after solved examples. None if it cannot be read."""
+        messages = [{"role": "system", "content": system_prompt}]
+        for case, answer in examples:
+            messages += [{"role": "user", "content": case}, {"role": "assistant", "content": answer}]
+        messages.append({"role": "user", "content": message})
+        started, p, text = time.perf_counter(), None, ""
+        stats = {"ttft": None, "reasoning_s": 0.0, "answer_s": None, "total_s": None, "prompt_tokens": None,
+                 "completion_tokens": None, "finish_reason": None, "timed_out": False, "invalid_json": False}
+        try:
+            reply = self.client.chat.completions.create(
+                model=self.model, messages=messages, max_tokens=3, temperature=0, logprobs=True, top_logprobs=20,
+                extra_body={"chat_template_kwargs": {"enable_thinking": False, "thinking": False}}, timeout=LLM_TIME_LIMIT_SECONDS)
+            choice = reply.choices[0]
+            text = choice.message.content or ""
+            for token in (choice.logprobs.content or []) if choice.logprobs else []:
+                if token.token.strip().lower() in ("yes", "no"):
+                    mass = {"yes": 0.0, "no": 0.0}
+                    for alt in token.top_logprobs:
+                        word = alt.token.strip().lower()
+                        if word in mass:
+                            mass[word] += math.exp(alt.logprob)
+                    if sum(mass.values()) > 0:
+                        p = mass["yes"] / sum(mass.values())
+                    break
+            if reply.usage:
+                stats["prompt_tokens"], stats["completion_tokens"] = reply.usage.prompt_tokens, reply.usage.completion_tokens
+        except (APITimeoutError, httpx.TimeoutException):
+            stats["timed_out"] = True
+        except BadRequestError as e:
+            print(f"WARNING: agent {self.agent_index} coverage question rejected: {e}")
+        stats["total_s"] = stats["answer_s"] = time.perf_counter() - started
+        stats["invalid_json"] = p is None and not stats["timed_out"]
+        self.last_stats = stats
+        self.call_stats.append(stats)
+        self.response_times.append(stats["total_s"])
+        self.last_raw = {"reasoning": "", "content": text}
+        return p
+
     # One stateless LLM call that must return a JSON object containing `key` (no chat history is kept).
     # Used by the hybrid planner for belief queries; timing and token stats join call_stats.
     def query_json(self, system_prompt, message, key, schema=None):
@@ -885,6 +943,8 @@ class AgentHandler:
                 self.system_prompt += LLM_COORDINATION_TEXT
 
         self.deadlines = make_deadlines(self.environment.target_locations) if scenario == 1 else {}
+        if Environment.WORK_ROUNDS and COMPLETION_KNOWLEDGE != "learned":
+            raise ValueError("on-site work (WORK_ROUNDS) needs COMPLETION_KNOWLEDGE = \"learned\"")
         self.completed_round = {}        # target index -> rounds elapsed when it was completed
         if scenario == 1:
             self.system_prompt += self._constraints_text()
@@ -961,6 +1021,14 @@ class AgentHandler:
                      f"mission once charged. If your battery runs out anywhere but the base, your drone is LOST for "
                      f"the rest of the mission. Each prompt shows your battery, the battery needed to fly home, and "
                      f"for each target the battery needed to fly there and then home.\n")
+        if Environment.WORK_ROUNDS:
+            w = Environment.WORK_ROUNDS
+            text += (f"\nNOTE: ON-SITE WORK. Reaching a target is not enough: serving it takes {w} rounds of work there. An Exclusive target "
+                     f"needs one drone to work {w} rounds; a Joint target needs two drones working there together for {w} rounds; a "
+                     f"Sequential target needs three different drones that each work {w} rounds. Once you start, you stay until the work "
+                     f"is done. Finished work leaves NO visible trace: you cannot see that a target is complete when you arrive, and if "
+                     f"nobody told you, you do the whole job again for nothing. So tell your teammates what is complete, and avoid targets "
+                     f"that a teammate has probably finished.\n")
         if self.deadlines:
             text += ("\nNOTE: DEADLINES. Some targets must be completed by a given round, shown next to them. A target "
                      "completed after its deadline must still be completed, but counts as a missed deadline.\n")
@@ -1169,7 +1237,7 @@ class AgentHandler:
           "method", "llm_stages", "channel", "outage_rounds", "connected_share", "messages_connected", "brief_mode",
           "type_right_1", "type_total_1", "type_right_2", "type_total_2", "type_right_3", "type_total_3",
           "cover_tp", "cover_fp", "cover_tn", "cover_fn", "cover_assumed_right", "cover_answers",
-          "completion_knowledge", "tasks_done_round"]
+          "completion_knowledge", "tasks_done_round", "work_rounds", "redone_rounds"]
         
 
         target_types = self.environment.get_target_amounts()
@@ -1271,6 +1339,8 @@ class AgentHandler:
             # completions, the time drones spend finding out that everything is done). Empty if the mission failed first.
             max(self.completed_round.values(), default=0)
             if len(self.completed_round) == len(self.environment.target_locations) else "",
+            Environment.WORK_ROUNDS,
+            sum(t.redone_rounds for t in self.environment.target_locations),     # drone-rounds of work on finished tasks
         ]
 
         append_summary_row(self.summary_log_path, header, row)
@@ -1314,6 +1384,8 @@ class AgentHandler:
         return not any(self._available(t, agent_index) for t in self._targets(agent_index))
 
     def _learn_by_sight(self):
+        if Environment.WORK_ROUNDS:          # finished work leaves no trace: see Environment._work
+            return
         for agent in self.agents:
             if agent.lost:
                 continue
@@ -1482,6 +1554,12 @@ class AgentHandler:
         scene = self._planner_scene(agent_index)
 
         def ask(system_prompt, user_prompt, key, ids):
+            if key == "yesno":
+                p = agent.query_yesno(system_prompt, user_prompt, coverage_examples())
+                truth = self._actually_covered(agent_index, int(ids[0].split("_")[1]))
+                print(f"[COVER QUESTION] drone {agent_index} {ids[0]} (actual: {'yes' if truth else 'no'}) "
+                      f"P(yes)={'unreadable' if p is None else f'{p:.3f}'}: {json.dumps(user_prompt)}")
+                return p
             schema = {"covered": build_coverage_schema, "answers": build_node_schema}.get(key, build_belief_schema)(ids)
             reply = agent.query_json(system_prompt, user_prompt, key=key, schema=schema)
             if HYBRID_PRINT_BELIEFS:
@@ -2177,6 +2255,8 @@ class AgentHandler:
         # Recalled/inactive agents are never prompted
         if agent.inaction or agent.target_index in ("Home", "Recharge"):
             return False
+        if self._working(agent):
+            return False
 
         # The agent is doing nothing: never assigned (-1) or chose IDLE (None)
         # Always prompt idle agents
@@ -2194,6 +2274,20 @@ class AgentHandler:
 
         # Target no longer needs this drone (already cleared, or too many drones assigned)
         return self._is_surplus(agent, target)
+
+    def _working(self, agent):
+        """On-site work: is this drone in the middle of a job it does not know to be pointless? It is asked once when it
+        starts (so its message can say what kind of task it found) and then left to finish."""
+        i = agent.target_index
+        if not Environment.WORK_ROUNDS or not isinstance(i, int) or i < 0 or i in agent.known_done:
+            return False
+        target, me = self.environment.target_locations[i], agent.agent_index
+        at = lambda a: a.target_index == i and geo.point_distance(a.location, target.get_location()) < VISIT_RADIUS_METERS
+        if not at(agent) or me not in target.seen or me in target.visitors:
+            return False
+        if target.target_type == TargetType.JOINT:
+            return any(a is not agent and not a.lost and i not in a.known_done and at(a) for a in self.agents)
+        return target.progress.get(me, 0) >= 2
 
     # Check if there is no need for the given agent to go to the given target
     # Mostly important for if there are too many drones going to one target.
@@ -2291,7 +2385,13 @@ class AgentHandler:
             "recharge_rounds": BATTERY_RECHARGE_ROUNDS,
             "battery_drain": BATTERY_DRAIN,
             "deadlines": self.deadlines,
+            "service": self._service(agent_index),
         }
+
+    def _service(self, agent_index):
+        """On-site work left for this drone at each target, in rounds ({} without on-site work)."""
+        work = Environment.WORK_ROUNDS
+        return {i: work - t.progress.get(agent_index, 0) for i, t in enumerate(self.environment.target_locations)} if work else {}
 
 
 # Statistical helper functions

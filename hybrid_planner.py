@@ -81,7 +81,10 @@ class HybridConfig:
     hold_cooldown: int = 30           # rounds a target stays set aside after a hold timeout
     stages: str = "both"              # which LLM stages run: "pre" (the launch brief read only), "during" (in-flight
                                       # coverage questions only; the brief is never read or shown) or "both"
-    cover_prompt: str = "timeline"     # "timeline": elapsed-time evidence, answered with a chance; "v1": yes/no (learned completions only)
+    cover_prompt: str = "timeline"     # "timeline": elapsed-time evidence, answered with a chance; "v1": yes/no; "examples": one
+                                       # target per call after solved examples, using the model's probability of "yes";
+                                       # "never": no LLM call, always "not covered" (control). Learned completions only.
+    work_rounds: int = 0               # rounds of on-site work a task takes (0: served by arriving)
     cover_min_chance: int = 70         # timeline: a target counts as covered from this chance (percent) up
     cover_commit: bool = True         # in-flight coverage questions: only asked when there is some evidence about a
                                       # silent teammate, which the prompt lists, and answered yes or no. False: the
@@ -106,7 +109,7 @@ class HybridConfig:
         return (f"llm={int(self.use_llm)},msg={int(self.use_messages)},types={int(self.share_types)},"
                 f"ttl={self.belief_ttl},mttl={self.memory_ttl},stale={self.stale_fallback},frame={self.framing},"
                 f"slots={self.slot_rule},prior={self.brief_mode},hold={self.hold_timeout}/{self.hold_cooldown},sheet={int(self.brief_worksheet)},enc={self.encoding},"
-                f"stages={self.stages},commit={int(self.cover_commit)},cover={self.cover_prompt}{self.cover_min_chance if self.cover_prompt == 'timeline' else ''},learn={int(self.completion_learned)}"
+                f"stages={self.stages},commit={int(self.cover_commit)},cover={self.cover_prompt}{self.cover_min_chance if self.cover_prompt in ('timeline', 'examples') else ''},work={self.work_rounds},learn={int(self.completion_learned)}"
                 f"{'' if self.message_max_chars is None else f',fit={self.message_max_chars}'}")
 
 
@@ -388,6 +391,14 @@ Reply with a single JSON object and nothing else:
 {"reason": "<where each silent teammate most likely is>", "answers": {"<question id>": "<yes or no>"}}
 Answer every question listed.
 """
+
+
+# One target per question, after solved examples from other missions (cover_prompt "examples")
+CASE_SYSTEM_PROMPT = """You are one drone in a team of drones that visits targets. Communication drops out, so you often do not know what your teammates have done. {work}You are given the facts about one target. Decide whether it is TAKEN CARE OF without you: either it is already complete (you may simply not have been told), or enough of your silent teammates are going to it, working at it or waiting at it right now.
+
+Reply with one word: yes (taken care of) or no."""
+CASE_WORK = ("Each drone that serves a target works there for {rounds} rounds, and finished work leaves no visible trace, so a drone "
+             "that goes to a finished target does the whole job again for nothing. ")
 
 
 # The same question with the passage of time worked out for the LLM, answered with a chance (cover_prompt "timeline")
@@ -906,7 +917,7 @@ class HybridPlanner:
             x = y = eta = 0.0
             for i in share:
                 t = targets[i]
-                eta += math.hypot(t.north_m - x, t.east_m - y) / speed + 1
+                eta += math.hypot(t.north_m - x, t.east_m - y) / speed + (self.cfg.work_rounds or 1)
                 x, y = t.north_m, t.east_m
                 if rnd <= self.cfg.convention_slack * eta + 10:
                     out.append((j, i))
@@ -1232,6 +1243,12 @@ class HybridPlanner:
     def _ask_nodes(self, ask_llm, questions, targets, scene, rnd, launch=False):
         """One LLM call for the given (kind, target) questions; valid answers are stored, the rest count as unknown.
         launch=True asks them with the brief-reading prompt instead of the in-flight one."""
+        if not launch and self.cfg.completion_learned and self.cfg.cover_prompt in ("examples", "never"):
+            for kind, i in [q for q in questions if q[0] == "cover"]:
+                self._ask_covered(ask_llm, i, targets, scene, rnd)
+            questions = [q for q in questions if q[0] != "cover"]
+            if not questions:
+                return
         self.queries += 1
         self.stats["brief_questions" if launch else "node_questions"] += len(questions)
         if launch:
@@ -1264,6 +1281,70 @@ class HybridPlanner:
                 self.stats["brief_unknown" if launch else "node_unknown"] += 1
             if not launch:
                 self.last_node_answers.append((kind, i, value))
+
+    def _ask_covered(self, ask_llm, i, targets, scene, rnd):
+        """One coverage question by itself ("examples"), or the no-LLM control that always answers no ("never")."""
+        self.stats["node_questions"] += 1
+        value = False
+        if self.cfg.cover_prompt == "examples":
+            self.queries += 1
+            p = ask_llm(CASE_SYSTEM_PROMPT.format(work=CASE_WORK.format(rounds=self.cfg.work_rounds) if self.cfg.work_rounds else ""),
+                        self.case_text(i, targets, scene, self.silent(), rnd), "yesno", [f"cover_{i}"])
+            value = None if p is None else 100 * p >= self.cfg.cover_min_chance
+            if value is None:
+                self.stats["node_failed"] += 1
+                self.stats["node_unknown"] += 1
+        if value is not None:
+            self.coverage[i] = Judgment(value, rnd)
+        self.last_node_answers.append(("cover", i, value))
+
+    def case_text(self, i, targets, scene, silent, rnd):
+        """What this drone knows that bears on whether target i is taken care of, as a short case."""
+        known = self._known_with_findings(scene, targets)
+        speed = max(float(scene["velocity"]), 1e-9)
+        place = lambda k: (targets[k].north_m, targets[k].east_m)
+        here = place(i)
+        fly = lambda a, b: math.dist(a, b) / speed
+        need = self.need_of(i, targets, known)
+        heard = sum(1 for b in self.beliefs.values() if b.source in ("msg", "obs") and b.target == i)
+        claims, sources, _, _ = self._inputs(targets, scene, silent)
+        share = {}
+        for key, t in claims.items():
+            if sources[key] == "convention":
+                share.setdefault(int(str(key).split(":")[1]), []).append(t)
+        others = [k for k, t in enumerate(targets) if not t.cleared and k != i]
+        deadline = (scene.get("deadlines") or {}).get(i)
+        s = lambda n: "" if n == 1 else "s"
+        lines = [f"Round {rnd} of the mission. The target needs {need} drone{s(need)}{'' if known(targets[i]) else ' (estimated)'}, and "
+                 + (f"{heard} that you can hear {'is' if heard == 1 else 'are'} on the way." if heard else "nobody you can hear is on the way."),
+                 "It has no deadline." if deadline is None else
+                 f"Its deadline was {rnd - deadline} round{s(rnd - deadline)} ago." if deadline <= rnd else
+                 f"Its deadline is in {deadline - rnd} round{s(deadline - rnd)}.",
+                 f"It is {fly((0, 0), here):.0f} rounds of flight from the base and {fly(scene['location'][:2], here):.0f} from you."]
+        rows = []
+        for j in silent:
+            last = self.last_known.get(j)
+            named = last is not None and last.target == i
+            if last is None:
+                start, ago, text = (0.0, 0.0), rnd, f"not heard since launch {rnd} round{s(rnd)} ago"
+            else:
+                start, ago = (place(last.target) if last.target is not None else (0.0, 0.0)), rnd - last.round
+                text = f"last heard {ago} round{s(ago)} ago, " + (
+                    "idle" if last.target is None else "going to THIS target" if named else
+                    "going to another target" + (" that is complete now" if targets[last.target].cleared else ""))
+            trip = fly(start, here)
+            nearer = sum(fly(start, place(k)) < trip for k in others)
+            if not named:
+                text += (f"; from there it needed {trip:.0f} rounds to get here, so it "
+                         + (f"has had {ago - trip:.0f} rounds to spare" if ago >= trip else "cannot be here yet")
+                         + f"; {nearer} other open target{s(nearer)} {'was' if nearer == 1 else 'were'} nearer to it")
+            if i in share.get(j, []):
+                text += "; the team's default split gives it this target"
+            rows.append((not named, trip - ago, f"- Teammate {j}: {text}."))
+        lines.append(f"Silent teammates ({len(silent)}):")
+        lines += [r[2] for r in sorted(rows)]
+        lines.append(f"Other targets not known to be complete: {len(others)}. Known to be complete: {len(targets) - len(others) - 1}.")
+        return "\n".join(lines)
 
     # -- planning ---------------------------------------------------------------
     def plan(self, agent_index, num_agents, targets, scene, ask_llm=None):

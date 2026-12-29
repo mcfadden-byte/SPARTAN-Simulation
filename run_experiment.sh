@@ -1,75 +1,86 @@
 #!/bin/bash
-# Runs every method at every communication reliability. Start the vLLM server first, then call this.
+# Runs every method at every communication reliability, several settings at the same time.
+# Start the vLLM server first, then call this.
 #
-#   bash run_experiment.sh pilot        20 missions at q = 0, 0.4, 1
+#   bash run_experiment.sh pilot        20 missions at q = 0.2, 0.4, 1
 #   bash run_experiment.sh full         100 missions at q = 0, 0.2, 0.4, 0.6, 0.8, 1
-#   bash run_experiment.sh during       does the during-mission LLM help? SPARTAN with and without it, 100 NEW missions
-#                                       (seeds_during.txt) at q = 0.2, 0.4, 0.6; learned completions
 #   bash run_experiment.sh nollm-full   only the two planners that need no LLM (no GPU); nollm-pilot likewise
 #
-# COMPLETIONS decides how a UAV finds out that a task is complete:
-#   instant   every UAV knows at once, even with no communication (default; how the earlier results were made)
-#   learned   only by being there or from a teammate's message
-#   e.g.  COMPLETIONS=learned bash run_experiment.sh pilot      Each setting gets its own results folder.
+# WORK (default 10): rounds of on-site work a task takes. Finished work leaves no visible trace, so a UAV that was not told
+#   does the job again. WORK=0 is the earlier rule (arriving is enough, and an arriving UAV sees whether the task is done).
 #
-# Results go to a "results" folder NEXT TO this repository (/home/jdmcfadd/results for /home/jdmcfadd/TUCLAR-Simulation).
-# Set RESULTS to a full path to put them somewhere else.
+# How much runs at once: JOBS settings (method and q) x PARALLEL missions each. Default 4 x 12 = 48 missions. The planner's search
+#   is limited by a count of steps, not by time, so a busy machine makes runs slower but does not change the plans. Raise JOBS
+#   or PARALLEL if the GPU is not busy; lower them if the log shows LLM timeouts.
 #
-# Other settings (environment variables): PARALLEL (missions at once), OUTAGE_ROUNDS, BRIEF, METHODS, RESULTS.
-# Safe to stop and restart: missions already in the results are skipped, so running the same command again after a
-# server crash runs only what is missing.
+# Results go to a "results" folder NEXT TO this repository; set RESULTS to a full path to put them somewhere else.
+# Other settings (environment variables): SEEDS (file), COMPLETIONS (instant|learned), OUTAGE_ROUNDS, BRIEF, METHODS, QS, RUNS,
+#   COVER (in-flight question: examples|timeline|v1).
+# Safe to stop and restart: finished missions are skipped, so running the same command again runs only what is missing.
 set -u
 cd "$(dirname "$0")" || exit 1      # works from any folder
 MODE=${1:-pilot}
-PARALLEL=${PARALLEL:-20}
+WORK=${WORK:-10}
+JOBS=${JOBS:-4}
+PARALLEL=${PARALLEL:-12}
 OUTAGE_ROUNDS=${OUTAGE_ROUNDS:-20}
 BRIEF=${BRIEF:-sites}
-SEEDS=seeds_100.txt
-if [ "$MODE" = during ]; then COMPLETIONS=${COMPLETIONS:-learned}; METHODS=${METHODS:-"spartan spartan_pre"}; SEEDS=seeds_during.txt; fi
-COMPLETIONS=${COMPLETIONS:-instant}
-METHODS=${METHODS:-"htn htn_oracle llm spartan spartan_pre spartan_during"}
+COMPLETIONS=${COMPLETIONS:-learned}
+if [ "$WORK" -gt 0 ]; then SEEDS=${SEEDS:-seeds_work.txt}; COVER=${COVER:-examples}; else SEEDS=${SEEDS:-seeds_100.txt}; COVER=${COVER:-timeline}; fi
+METHODS=${METHODS:-"spartan spartan_rule spartan_pre spartan_during htn htn_oracle llm"}
 case "$MODE" in
   nollm-*) METHODS="htn htn_oracle"; MODE=${MODE#nollm-} ;;
 esac
 case "$MODE" in
-  pilot) QS="0.0 0.4 1.0"; RUNS=20 ;;
-  full)  QS="0.0 0.2 0.4 0.6 0.8 1.0"; RUNS=100 ;;
-  during) QS="0.4 0.2 0.6"; RUNS=100 ;;
-  *) echo "usage: bash run_experiment.sh pilot|full|during|nollm-pilot|nollm-full"; exit 2 ;;
+  pilot) QS=${QS:-"0.2 0.4 1.0"}; RUNS=${RUNS:-20} ;;
+  full)  QS=${QS:-"0.4 0.2 0.6 0.0 0.8 1.0"}; RUNS=${RUNS:-100} ;;
+  *) echo "usage: bash run_experiment.sh pilot|full|nollm-pilot|nollm-full"; exit 2 ;;
 esac
-RESULTS=${RESULTS:-$(cd .. && pwd)/results/bursty_${MODE}_$COMPLETIONS}
+[ -f "$SEEDS" ] || { echo "seed file $SEEDS not found in $(pwd)"; exit 2; }
+RESULTS=${RESULTS:-$(cd .. && pwd)/results/bursty_${MODE}_${COMPLETIONS}_work$WORK}
 export LOG_DIR=$RESULTS
-echo "Results folder: $RESULTS"
+echo "Results folder: $RESULTS   ($JOBS settings at once, $PARALLEL missions each)"
 mkdir -p "$RESULTS"
 URL=${LLM_BASE_URL:-http://localhost:8000/v1}
-missing=0
+
+remaining() { python3 analyze_results.py --remaining "$1" "$2" "$RUNS" "$SEEDS" "$RESULTS/summary_log.csv" "$RESULTS/todo_$1_q$2.txt"; }
+
+run_setting() {      # method, q
+  local m=$1 q=$2 llm=1 flags n left todo="$RESULTS/todo_$1_q$2.txt"
+  case "$m" in
+    htn)            flags="--planner htn"; llm=0 ;;
+    htn_oracle)     flags="--planner htn --type-prior oracle"; llm=0 ;;
+    llm)            flags="--planner llm" ;;
+    spartan)        flags="--planner hybrid --llm-stages both --cover-prompt $COVER" ;;
+    spartan_rule)   flags="--planner hybrid --llm-stages both --cover-prompt never" ;;
+    spartan_pre)    flags="--planner hybrid --llm-stages pre" ;;
+    spartan_during) flags="--planner hybrid --llm-stages during --cover-prompt $COVER" ;;
+    *) echo "unknown method $m"; return ;;
+  esac
+  n=$(remaining "$m" "$q")
+  if [ "$n" -eq 0 ]; then echo "== $m q=$q: done"; rm -f "$todo"; return; fi
+  if [ $llm -eq 1 ] && ! curl -sf -m 20 -H "Authorization: Bearer ${NVIDIA_API_KEY:-EMPTY}" "$URL/models" > /dev/null; then
+    echo "== $m q=$q: SKIPPED, no LLM server at $URL"; return
+  fi
+  echo "== $m q=$q: $n missions started $(date +%H:%M)"
+  # --parallel must stay above 1: that selects the headless batch mode
+  python3 main.py $flags --channel bursty --outage-rounds "$OUTAGE_ROUNDS" --comms-quality "$q" --brief "$BRIEF" \
+    --completion-knowledge "$COMPLETIONS" --work-rounds "$WORK" --seed-file "$todo" --parallel "$PARALLEL" > "$RESULTS/log_${m}_q$q.txt" 2>&1
+  left=$(remaining "$m" "$q")
+  if [ "$left" -eq 0 ]; then rm -f "$todo"; echo "== $m q=$q: finished $(date +%H:%M)"
+  else echo "== $m q=$q: $left missions did not finish; see $RESULTS/log_${m}_q$q.txt"; fi
+}
 
 for q in $QS; do
   for m in $METHODS; do
-    llm=1
-    case "$m" in
-      htn)            flags="--planner htn"; llm=0 ;;
-      htn_oracle)     flags="--planner htn --type-prior oracle"; llm=0 ;;
-      llm)            flags="--planner llm" ;;
-      spartan)        flags="--planner hybrid --llm-stages both" ;;
-      spartan_pre)    flags="--planner hybrid --llm-stages pre" ;;
-      spartan_during) flags="--planner hybrid --llm-stages during" ;;
-      *) echo "unknown method $m"; exit 2 ;;
-    esac
-    todo="$RESULTS/todo_${m}_q$q.txt"
-    n=$(python3 analyze_results.py --remaining "$m" "$q" "$RUNS" "$SEEDS" "$RESULTS/summary_log.csv" "$todo")
-    if [ "$n" -eq 0 ]; then echo "== $m q=$q: done"; rm -f "$todo"; continue; fi
-    if [ $llm -eq 1 ] && ! curl -sf -m 20 -H "Authorization: Bearer ${NVIDIA_API_KEY:-EMPTY}" "$URL/models" > /dev/null; then
-      echo "== $m q=$q: SKIPPED, no LLM server at $URL"; missing=$((missing + n)); continue
-    fi
-    echo "== $m q=$q: $n missions"
-    # --parallel must stay above 1: that selects the headless batch mode
-    python3 main.py $flags --channel bursty --outage-rounds "$OUTAGE_ROUNDS" --comms-quality "$q" --brief "$BRIEF" --completion-knowledge "$COMPLETIONS" \
-      --seed-file "$todo" --parallel "$PARALLEL" 2>&1 | tail -n 4
-    left=$(python3 analyze_results.py --remaining "$m" "$q" "$RUNS" "$SEEDS" "$RESULTS/summary_log.csv" "$todo")
-    [ "$left" -eq 0 ] && rm -f "$todo" || echo "   $left missions did not finish"
-    missing=$((missing + left))
+    while [ "$(jobs -rp | wc -l)" -ge "$JOBS" ]; do sleep 2; done
+    run_setting "$m" "$q" &
+    sleep 1
   done
 done
+wait
+
+missing=0
+for q in $QS; do for m in $METHODS; do n=$(remaining "$m" "$q"); missing=$((missing + n)); [ "$n" -eq 0 ] && rm -f "$RESULTS/todo_${m}_q$q.txt"; done; done
 [ $missing -gt 0 ] && echo "INCOMPLETE: $missing missions missing. Run the same command again to fill them in."
 python3 analyze_results.py "$RESULTS/summary_log.csv" | tee "$RESULTS/analysis.txt"

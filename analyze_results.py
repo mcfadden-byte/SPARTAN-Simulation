@@ -11,7 +11,7 @@ import os
 import statistics as st
 import sys
 
-ORDER = ["htn", "htn_rule", "htn_oracle", "llm", "spartan", "spartan_pre", "spartan_during"]
+ORDER = ["htn", "htn_rule", "htn_oracle", "llm", "spartan", "spartan_rule", "spartan_pre", "spartan_during"]
 
 
 def rows_of(path):
@@ -80,15 +80,18 @@ def main(path):
             if base in methods and len(methods) > 1:
                 table(f"  paired difference from {base} (negative = faster)", [m for m in methods if m != base], qs,
                       lambda m, q: ci([num(data[(m, x, s)], col) - num(data[(base, x, s)], col) for x, s in pairs(q)]))
-        stages = [m for m in ("spartan_pre", "spartan_during") if m in methods]
+        stages = [m for m in ("spartan_rule", "spartan_pre", "spartan_during") if m in methods]
         if "spartan" not in methods or not stages:
             continue
         table("  what each stage adds: SPARTAN minus the version without it", stages, qs,
               lambda m, q: ci([num(data[("spartan", x, s)], col) - num(data[(m, x, s)], col) for x, s in pairs(q)]))
-        print("  (spartan_pre row: value of the during-mission stage; spartan_during row: value of the brief)")
+        print("  (spartan_pre row: value of the during-mission stage; spartan_rule row: value of the LLM's answers over always "
+              "answering 'not covered'; spartan_during row: value of the brief)")
 
     mean = lambda m, q, f: st.mean([f(r) for r in pick(m, q)]) if pick(m, q) else float("nan")
     table("Missed deadlines per mission", methods, qs, lambda m, q: f"{mean(m, q, lambda r: num(r, 'deadlines_missed')):.2f}")
+    if any(num(r, "work_rounds") for r in data.values()):
+        table("Work redone on finished tasks, UAV-rounds per mission", methods, qs, lambda m, q: f"{mean(m, q, lambda r: num(r, 'redone_rounds')):.0f}")
     table("UAVs lost per mission", methods, qs, lambda m, q: f"{mean(m, q, lambda r: num(r, 'drones_lost')):.2f}")
     table("LLM calls per mission", methods, qs, lambda m, q: f"{mean(m, q, lambda r: num(r, 'num_llm_calls')):.1f}")
     table("Failed LLM calls per mission (timeouts, malformed)", methods, qs, lambda m, q: "%.2f" % mean(
