@@ -62,16 +62,6 @@ class Observation:
     targets: tuple
     all_cleared: bool
 
-    def available_targets(self):
-        """Targets worth flying to: not cleared, and not a Sequential I already counted toward."""
-        return [t for t in self.targets
-                if not t.cleared and not (t.kind == TargetType.SEQUENTIAL and t.visited_by_me)]
-
-    def others_on(self, target: TargetView):
-        """Teammates whose last order was this target."""
-        return tuple(i for i in target.claimants if i != self.agent_index)
-
-
 @dataclass
 class Decision:
     action: str                           # "IDLE", "RECALL", or "FLY <target index>"

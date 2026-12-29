@@ -241,11 +241,6 @@ class Environment:
             dist=self.area_size_m / math.sqrt(2)
         )
 
-    # Checks if a point is inside a building
-    def is_blocked(self, lat, lon):
-        point = Point(lon, lat)
-        return self.buildings_gdf.intersects(point).any()
-
     def _spawn_vision_obstacles(self, count: int):
         """Random regular pentagons. Rejects any covering the origin or a target."""
         half = self.area_size_m / 2
@@ -315,7 +310,7 @@ class Environment:
                         target.cleared = True       # the last drone does not know that it was the last
 
     def check_visits(self, agents):
-        if self.WORK_ROUNDS:
+        if Environment.WORK_ROUNDS:       # (find_optimal and rule_baseline call this without an Environment of their own)
             self._work(agents)
             return
         for target in self.target_locations:
@@ -328,20 +323,6 @@ class Environment:
     def all_targets_visited(self):
         return all(target.cleared for target in self.target_locations)
 
-
-    def check_visit(self, lat: float, lon: float, alt: float):
-        for location in self.target_locations:
-            lat1, lon1, alt1 = location.get_location()
-            if geo.degrees_to_meters(lat1, lon1, alt1, lat, lon, alt) < VISIT_RADIUS_METERS:
-                return True
-        return False
-
-    # Return an array with the [x, y, z] locations of each target
-    def get_target_locations(self):
-        result = []
-        for target in self.target_locations:
-            result.append(target.get_location())
-        return result
 
     # Spawn the given targets within the simulation area
     def _spawn_targets(self, counts: dict):

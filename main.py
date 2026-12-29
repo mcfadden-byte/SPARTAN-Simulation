@@ -22,6 +22,7 @@ from matplotlib.lines import Line2D
 from matplotlib.patches import Polygon as MplPolygon
 
 import agent as agent_mod
+import coverage_model
 import find_optimal
 import rule_baseline
 import utils_geometry as geo
@@ -45,6 +46,7 @@ DRONE_OVERRIDES = {}
 
 # Parameters of the simulated area (shared by the interactive and batch paths)
 SCENARIO, CENTER_LAT, CENTER_LON, AREA_SIZE_M = 1, 44.6883889, -111.1176389, 2500
+NUM_AGENTS = 5   # drones in the team; the command-line flag --num-agents overrides this
 
 TARGET_COLORS = {
     TargetType.EXCLUSIVE: "red",
@@ -89,7 +91,7 @@ class Simulation:
         num_agents: int
         match self.scenario:
             case 0: num_agents = 1
-            case 1: num_agents = 5
+            case 1: num_agents = NUM_AGENTS
 
         # Edit individual entries for a heterogeneous team, e.g. DroneParams(comms_distance=500)
         drone_params = [DroneParams(**DRONE_OVERRIDES) for _ in range(num_agents)]
@@ -540,10 +542,12 @@ def parse_args():
     parser.add_argument("--llm-stages", choices=["both", "pre", "during"], default=None,
                         help="hybrid: which LLM stages run. pre = only the brief read at launch; during = only the "
                              "in-flight coverage questions, without the brief (HYBRID_LLM_STAGES)")
-    parser.add_argument("--cover-prompt", choices=["timeline", "v1", "examples", "never"], default=None,
-                        help="in-flight coverage questions: wording, or never = no LLM, always 'not covered' (HYBRID_COVER_PROMPT)")
+    parser.add_argument("--cover-prompt", choices=["timeline", "v1", "examples", "never", "oracle", "stats"], default=None,
+                        help="in-flight coverage questions: wording, never = no LLM, always 'not covered', oracle = no LLM, "
+                             "always the true answer, or stats = no LLM, a statistical model (HYBRID_COVER_PROMPT)")
     parser.add_argument("--cover-min-chance", type=int, default=None,
                         help="chance (percent) from which a target counts as covered (HYBRID_COVER_MIN_CHANCE)")
+    parser.add_argument("--num-agents", type=_positive_int, default=None, help="drones in the team (NUM_AGENTS)")
     parser.add_argument("--work-rounds", type=int, default=None,
                         help="rounds of on-site work per task, leaving no visible trace; 0 = served by arriving (Environment.WORK_ROUNDS)")
     parser.add_argument("--cover-commit", choices=["on", "off"], default=None,
@@ -709,11 +713,21 @@ def apply_agent_settings(args):
     if args.llm_stages is not None:
         agent_mod.HYBRID_LLM_STAGES = args.llm_stages
     if args.cover_prompt is not None:
+        if args.cover_prompt == "oracle" and agent_mod.COMPLETION_KNOWLEDGE != "learned":
+            sys.exit("--cover-prompt oracle needs --completion-knowledge learned")
         agent_mod.HYBRID_COVER_PROMPT = args.cover_prompt
     if args.cover_min_chance is not None:
         agent_mod.HYBRID_COVER_MIN_CHANCE = args.cover_min_chance
     if args.work_rounds is not None:
         Environment.WORK_ROUNDS = args.work_rounds
+    if args.num_agents is not None:
+        global NUM_AGENTS
+        NUM_AGENTS = args.num_agents
+    if agent_mod.HYBRID_COVER_PROMPT == "stats":
+        if agent_mod.COMPLETION_KNOWLEDGE != "learned":
+            sys.exit("--cover-prompt stats needs --completion-knowledge learned")
+        if not os.path.exists(coverage_model.model_path(Environment.WORK_ROUNDS)):
+            sys.exit(f"--cover-prompt stats: no model was fitted for {Environment.WORK_ROUNDS} rounds of on-site work (coverage_model_<W>.json)")
     if args.cover_commit is not None:
         agent_mod.HYBRID_COVER_COMMIT = args.cover_commit == "on"
     if args.llm_framing is not None:
@@ -795,8 +809,10 @@ if __name__ == "__main__":
             sim.init_handler()
             sim.handler.seed = run_seed
             sim.show_map()
-            optimal = sim.find_optimal()
-            rule = rule_baseline.evaluate(sim.environment, sim.handler.drone_params, trials=50, type_visibility=agent_mod.TARGET_TYPE_VISIBILITY)
+            optimal = rule = None
+            if not Environment.WORK_ROUNDS:      # both references assume that a task is served by arriving
+                optimal = sim.find_optimal()
+                rule = rule_baseline.evaluate(sim.environment, sim.handler.drone_params, trials=50, type_visibility=agent_mod.TARGET_TYPE_VISIBILITY)
             if run_seed is not None:
                 random.seed(f"{run_seed}:{i}")    # message loss and sensing noise: reproducible per (seed, run)
 

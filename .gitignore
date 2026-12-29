@@ -226,3 +226,7 @@ __marimo__/
 *LOCAL*
 *REMOTE*
 *.orig
+
+# Local virtual environment and unused weather / airport data
+/tuclar/
+/data/

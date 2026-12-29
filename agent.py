@@ -113,7 +113,8 @@ HYBRID_COVER_COMMIT = True            # in-flight coverage questions list the ev
 HYBRID_COVER_PROMPT = "timeline"       # in-flight coverage questions (learned completions): "timeline" works out what silent teammates
                                        # had time for and asks for a chance; "v1" is the earlier yes/no question
                                        # "examples": one target per call after solved examples (coverage_examples_W.json),
-                                       # deciding by the model's own probability of "yes"; "never": no LLM, always "no" (control)
+                                       # deciding by the model's own probability of "yes"; "never": no LLM, always "no" (control);
+                                       # "oracle": no LLM, always the true answer (control)
 HYBRID_COVER_MIN_CHANCE = 60           # timeline, examples: a target counts as covered from this chance (percent) up
 HYBRID_USE_MESSAGES = True            # read and send codebook messages (claim(T), type(T,K), idle)
 HYBRID_SHARE_TYPES = True             # include type(T,K) findings in messages and accept them from teammates
@@ -316,7 +317,7 @@ def coverage_examples():
 def method_label():
     """Name of the method being run, for the summary log."""
     if PLANNER_MODE == "hybrid":
-        rule = "_rule" if HYBRID_COVER_PROMPT == "never" and HYBRID_LLM_STAGES != "pre" else ""
+        rule = {"never": "_rule", "oracle": "_oracle", "stats": "_stats"}.get(HYBRID_COVER_PROMPT, "") if HYBRID_LLM_STAGES != "pre" else ""
         return "spartan" + {"both": "", "pre": "_pre", "during": "_during"}[HYBRID_LLM_STAGES] + rule
     if PLANNER_MODE == "htn" and resolve_type_prior() != "none":
         return f"htn_{resolve_type_prior()}"
@@ -863,21 +864,6 @@ class Agent:
         self.location[0] += self.velocity[0]
         self.location[1] += self.velocity[1]
         self.location[2] += self.velocity[2]
-
-    # Scalar distance between an Agent and its target.
-    def distance_to_target(self, environment):
-        if self.target_index is None:
-            return None
-        target = environment.target_locations[self.target_index]
-        return geo.point_distance(self.location, target.get_location())
-
-    # Scalar distance between an Agent and its previous target.
-    def distance_to_last_target(self, environment):
-        if self.last_target is None:
-            return None
-        target = environment.target_locations[self.last_target]
-        return geo.point_distance(self.location, target.get_location())
-
 
 # Handles the LLMs as a group.
 class AgentHandler:
@@ -1554,6 +1540,8 @@ class AgentHandler:
         scene = self._planner_scene(agent_index)
 
         def ask(system_prompt, user_prompt, key, ids):
+            if key == "truth":       # cover_prompt "oracle" only: the one place where ground truth reaches a planner
+                return self._actually_covered(agent_index, int(ids[0].split("_")[1]))
             if key == "yesno":
                 p = agent.query_yesno(system_prompt, user_prompt, coverage_examples())
                 truth = self._actually_covered(agent_index, int(ids[0].split("_")[1]))
