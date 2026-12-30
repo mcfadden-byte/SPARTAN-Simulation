@@ -219,6 +219,7 @@ __marimo__/
 
 # Logs
 *.csv
+!/fine_tuning/settings.csv
 
 # Git merge files
 *BACKUP*
