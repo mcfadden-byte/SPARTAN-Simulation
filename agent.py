@@ -321,7 +321,7 @@ def coverage_examples():
 def method_label():
     """Name of the method being run, for the summary log."""
     if PLANNER_MODE == "hybrid":
-        rule = {"never": "_rule", "oracle": "_oracle", "stats": "_stats", "finetuned": "_ft"}.get(HYBRID_COVER_PROMPT, "") if HYBRID_LLM_STAGES != "pre" else ""
+        rule = {"never": "_rule", "oracle": "_oracle", "finetuned": "_ft"}.get(HYBRID_COVER_PROMPT, "") if HYBRID_LLM_STAGES != "pre" else ""
         return "spartan" + {"both": "", "pre": "_pre", "during": "_during"}[HYBRID_LLM_STAGES] + rule
     if PLANNER_MODE == "htn" and resolve_type_prior() != "none":
         return f"htn_{resolve_type_prior()}"

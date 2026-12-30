@@ -11,8 +11,8 @@ import os
 import statistics as st
 import sys
 
-ORDER = ["htn", "htn_rule", "htn_oracle", "llm", "spartan_ft", "spartan_during_ft", "spartan", "spartan_rule", "spartan_stats", "spartan_oracle", "spartan_pre", "spartan_during",
-         "spartan_during_rule", "spartan_during_stats", "spartan_during_oracle"]
+ORDER = ["htn", "htn_rule", "htn_oracle", "llm", "spartan_ft", "spartan_during_ft", "spartan", "spartan_rule", "spartan_oracle", "spartan_pre", "spartan_during",
+         "spartan_during_rule", "spartan_during_oracle"]
 
 
 def rows_of(path):
@@ -81,13 +81,13 @@ def main(path):
             if base in methods and len(methods) > 1:
                 table(f"  paired difference from {base} (negative = faster)", [m for m in methods if m != base], qs,
                       lambda m, q: ci([num(data[(m, x, s)], col) - num(data[(base, x, s)], col) for x, s in pairs(q)]))
-        stages = [m for m in ("spartan_rule", "spartan_stats", "spartan_oracle", "spartan_pre", "spartan_during") if m in methods]
+        stages = [m for m in ("spartan_rule", "spartan_oracle", "spartan_pre", "spartan_during") if m in methods]
         if "spartan" not in methods or not stages:
             continue
         table("  what each stage adds: SPARTAN minus the version without it", stages, qs,
               lambda m, q: ci([num(data[("spartan", x, s)], col) - num(data[(m, x, s)], col) for x, s in pairs(q)]))
         print("  (spartan_pre row: value of the during-mission stage; spartan_rule row: value of the LLM's answers over always "
-              "answering 'not covered'; spartan_stats row: over a statistical model's answers; spartan_during row: value of the brief; spartan_oracle row: what wrong coverage answers cost)")
+              "answering 'not covered'; spartan_during row: value of the brief; spartan_oracle row: what wrong coverage answers cost)")
 
     mean = lambda m, q, f: st.mean([f(r) for r in pick(m, q)]) if pick(m, q) else float("nan")
     table("Missed deadlines per mission", methods, qs, lambda m, q: f"{mean(m, q, lambda r: num(r, 'deadlines_missed')):.2f}")

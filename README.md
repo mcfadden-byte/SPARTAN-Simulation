@@ -46,7 +46,6 @@ the LLM ones vary a little from run to run. All options are explained at the top
 | `spartan`, `spartan_during` | the same with the original model and solved examples, "covered" from 60% |
 | `spartan_rule`, `spartan_during_rule` | control: always "not covered" |
 | `spartan_oracle`, `spartan_during_oracle` | control: always the true answer |
-| `spartan_stats`, `spartan_during_stats` | control: a statistical model answers |
 
 ## Fine-tuning
 
@@ -73,7 +72,7 @@ Step 2 ran in the vLLM environment on four H100 GPUs, in under an hour.
 | `hybrid_planner.py` | SPARTAN: beliefs, prompts and messages |
 | `htn_planner.py`, `htn_hierarchical.py`, `fast_search.c` | the planner; the C file is an optional faster search |
 | `brief.py` | mission briefs |
-| `coverage_examples_*.json`, `coverage_model*` | solved examples for the original model; the statistical control |
+| `coverage_examples_*.json` | solved examples for the original model |
 | `seeds_*.txt` | mission sets; `seeds_final.txt` is the final test |
 | `analyze_results.py`, `compare_runs.py` | tables from the results |
 | `cache/` | map data, so that runs need no internet |

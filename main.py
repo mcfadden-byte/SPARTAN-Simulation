@@ -22,7 +22,6 @@ from matplotlib.lines import Line2D
 from matplotlib.patches import Polygon as MplPolygon
 
 import agent as agent_mod
-import coverage_model
 import find_optimal
 import rule_baseline
 import utils_geometry as geo
@@ -542,9 +541,9 @@ def parse_args():
     parser.add_argument("--llm-stages", choices=["both", "pre", "during"], default=None,
                         help="hybrid: which LLM stages run. pre = only the brief read at launch; during = only the "
                              "in-flight coverage questions, without the brief (HYBRID_LLM_STAGES)")
-    parser.add_argument("--cover-prompt", choices=["timeline", "v1", "examples", "finetuned", "never", "oracle", "stats"], default=None,
-                        help="in-flight coverage questions: wording, finetuned = the fine-tuned model (COVER_MODEL), never = no LLM, always 'not covered', oracle = no LLM, "
-                             "always the true answer, or stats = no LLM, a statistical model (HYBRID_COVER_PROMPT)")
+    parser.add_argument("--cover-prompt", choices=["timeline", "v1", "examples", "finetuned", "never", "oracle"], default=None,
+                        help="in-flight coverage questions: wording, finetuned = the fine-tuned model (COVER_MODEL), never = no LLM, "
+                             "always 'not covered', or oracle = no LLM, always the true answer (HYBRID_COVER_PROMPT)")
     parser.add_argument("--cover-min-chance", type=int, default=None,
                         help="chance (percent) from which a target counts as covered (HYBRID_COVER_MIN_CHANCE)")
     parser.add_argument("--num-agents", type=_positive_int, default=None, help="drones in the team (NUM_AGENTS)")
@@ -746,11 +745,6 @@ def apply_agent_settings(args):
         agent_mod.COVER_ANSWER_ERRORS = tuple(float(x) for x in args.answer_errors.split(","))
     if agent_mod.HYBRID_COVER_PROMPT == "finetuned" and agent_mod.COMPLETION_KNOWLEDGE != "learned":
         sys.exit("--cover-prompt finetuned needs --completion-knowledge learned")
-    if agent_mod.HYBRID_COVER_PROMPT == "stats":
-        if agent_mod.COMPLETION_KNOWLEDGE != "learned":
-            sys.exit("--cover-prompt stats needs --completion-knowledge learned")
-        if not os.path.exists(coverage_model.model_path(Environment.WORK_ROUNDS)):
-            sys.exit(f"--cover-prompt stats: no model was fitted for {Environment.WORK_ROUNDS} rounds of on-site work (coverage_model_<W>.json)")
     if args.cover_commit is not None:
         agent_mod.HYBRID_COVER_COMMIT = args.cover_commit == "on"
     if args.llm_framing is not None:

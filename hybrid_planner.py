@@ -43,7 +43,6 @@ import time
 from collections import Counter
 from dataclasses import dataclass
 
-import coverage_model
 from environment import REQUIRED_DRONES, VISIT_RADIUS_METERS, TargetType
 from htn_planner import UNKNOWN_SLOT_GUESS, AStarHTNPlanner, PlanningBudgetExceeded, PlanningFailed
 
@@ -115,7 +114,7 @@ class HybridConfig:
         return (f"llm={int(self.use_llm)},msg={int(self.use_messages)},types={int(self.share_types)},"
                 f"ttl={self.belief_ttl},mttl={self.memory_ttl},stale={self.stale_fallback},frame={self.framing},"
                 f"slots={self.slot_rule},prior={self.brief_mode},hold={self.hold_timeout}/{self.hold_cooldown},sheet={int(self.brief_worksheet)},enc={self.encoding},"
-                f"stages={self.stages},commit={int(self.cover_commit)},cover={self.cover_prompt}{self.cover_min_chance if self.cover_prompt in ('timeline', 'examples', 'finetuned', 'stats') else ''},work={self.work_rounds},learn={int(self.completion_learned)}"
+                f"stages={self.stages},commit={int(self.cover_commit)},cover={self.cover_prompt}{self.cover_min_chance if self.cover_prompt in ('timeline', 'examples', 'finetuned') else ''},work={self.work_rounds},learn={int(self.completion_learned)}"
                 f"{'' if self.message_max_chars is None else f',fit={self.message_max_chars}'}")
 
 
@@ -1246,7 +1245,7 @@ class HybridPlanner:
     def _ask_nodes(self, ask_llm, questions, targets, scene, rnd, launch=False):
         """One LLM call for the given (kind, target) questions; valid answers are stored, the rest count as unknown.
         launch=True asks them with the brief-reading prompt instead of the in-flight one."""
-        if not launch and self.cfg.completion_learned and self.cfg.cover_prompt in ("examples", "finetuned", "never", "oracle", "stats"):
+        if not launch and self.cfg.completion_learned and self.cfg.cover_prompt in ("examples", "finetuned", "never", "oracle"):
             for kind, i in [q for q in questions if q[0] == "cover"]:
                 self._ask_covered(ask_llm, i, targets, scene, rnd)
             questions = [q for q in questions if q[0] != "cover"]
@@ -1286,8 +1285,8 @@ class HybridPlanner:
                 self.last_node_answers.append((kind, i, value))
 
     def _ask_covered(self, ask_llm, i, targets, scene, rnd):
-        """One coverage question by itself ("examples", "finetuned"), or a no-LLM control: always no ("never"), the truth ("oracle") or
-        a statistical model that sees the same text ("stats")."""
+        """One coverage question by itself ("examples", "finetuned"), or a no-LLM control: always no ("never")
+        or the truth ("oracle")."""
         self.stats["node_questions"] += 1
         value = False
         if self.cfg.cover_prompt == "oracle":
@@ -1296,9 +1295,6 @@ class HybridPlanner:
                 with open(os.path.join(self.cfg.cover_log, f"{os.getpid()}.jsonl"), "a") as f:
                     f.write(json.dumps({"mission": f"{targets[0].north_m:.3f}", "drone": self.me, "round": rnd, "target": i,
                                         "case": self.case_text(i, targets, scene, self.silent(), rnd), "answer": bool(self.last_truth)}) + "\n")
-        if self.cfg.cover_prompt == "stats":
-            case = self.case_text(i, targets, scene, self.silent(), rnd)
-            value = 100 * coverage_model.chance(case, self.cfg.work_rounds) >= self.cfg.cover_min_chance
         if self.cfg.cover_prompt in ("examples", "finetuned"):
             self.queries += 1
             p = ask_llm(CASE_SYSTEM_PROMPT.format(work=CASE_WORK.format(rounds=self.cfg.work_rounds) if self.cfg.work_rounds else ""),
