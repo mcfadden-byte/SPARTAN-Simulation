@@ -1,4 +1,4 @@
-# 100 missions for the on-site work rule; none is in seeds_100.txt or seeds_during.txt
+# 100 missions for the on-site work rule; none is in seeds_during.txt
 837934
 265006
 341738

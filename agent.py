@@ -44,6 +44,7 @@ AgentHandler:   A class that helps the simulation "handle" agents. Parses the ag
 LLM_BASE_URL = os.environ.get("LLM_BASE_URL", "http://localhost:8000/v1")
 LLM_API_KEY = os.environ.get("NVIDIA_API_KEY", "EMPTY")
 LLM_MODEL = os.environ.get("MODEL", "NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16")
+COVER_MODEL = os.environ.get("COVER_MODEL", "cover")   # served name of the fine-tuned model (cover_prompt "finetuned")
 LLM_TIME_LIMIT_SECONDS = 30
 LLM_ENABLE_REASONING = False
 LLM_REMEMBER_REASONING = True
@@ -113,9 +114,12 @@ HYBRID_COVER_COMMIT = True            # in-flight coverage questions list the ev
 HYBRID_COVER_PROMPT = "timeline"       # in-flight coverage questions (learned completions): "timeline" works out what silent teammates
                                        # had time for and asks for a chance; "v1" is the earlier yes/no question
                                        # "examples": one target per call after solved examples (coverage_examples_W.json),
-                                       # deciding by the model's own probability of "yes"; "never": no LLM, always "no" (control);
+                                       # deciding by the model's own probability of "yes"; "finetuned": the same question to the
+                                       # fine-tuned model, without examples; "never": no LLM, always "no" (control);
                                        # "oracle": no LLM, always the true answer (control)
-HYBRID_COVER_MIN_CHANCE = 60           # timeline, examples: a target counts as covered from this chance (percent) up
+COVER_LOG_DIR = None                   # folder: every coverage question is saved there with its true answer (training data)
+COVER_ANSWER_ERRORS = None             # "oracle" only: (share of true "yes" answered "no", share of true "no" answered "yes")
+HYBRID_COVER_MIN_CHANCE = 60           # timeline, examples, finetuned: a target counts as covered from this chance (percent) up
 HYBRID_USE_MESSAGES = True            # read and send codebook messages (claim(T), type(T,K), idle)
 HYBRID_SHARE_TYPES = True             # include type(T,K) findings in messages and accept them from teammates
 HYBRID_BELIEF_TTL = 10                # rounds before an LLM belief lapses
@@ -305,8 +309,8 @@ _coverage_examples = {}
 
 
 def coverage_examples():
-    """The solved examples shown before each coverage question (HYBRID_COVER_PROMPT "examples"), made by
-    make_coverage_examples.py from missions that are not used in any experiment."""
+    """The solved examples shown before each coverage question (HYBRID_COVER_PROMPT "examples"). They come from missions that
+    are not used in any experiment."""
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)), f"coverage_examples_{Environment.WORK_ROUNDS}.json")
     if path not in _coverage_examples:
         with open(path) as f:
@@ -317,7 +321,7 @@ def coverage_examples():
 def method_label():
     """Name of the method being run, for the summary log."""
     if PLANNER_MODE == "hybrid":
-        rule = {"never": "_rule", "oracle": "_oracle", "stats": "_stats"}.get(HYBRID_COVER_PROMPT, "") if HYBRID_LLM_STAGES != "pre" else ""
+        rule = {"never": "_rule", "oracle": "_oracle", "stats": "_stats", "finetuned": "_ft"}.get(HYBRID_COVER_PROMPT, "") if HYBRID_LLM_STAGES != "pre" else ""
         return "spartan" + {"both": "", "pre": "_pre", "during": "_during"}[HYBRID_LLM_STAGES] + rule
     if PLANNER_MODE == "htn" and resolve_type_prior() != "none":
         return f"htn_{resolve_type_prior()}"
@@ -639,7 +643,7 @@ class Agent:
             node_max_probes=NODE_MAX_PROBES,
             probe_budget_s=NODE_PROBE_BUDGET_S,
             stages=HYBRID_LLM_STAGES,
-            cover_commit=HYBRID_COVER_COMMIT, cover_prompt=HYBRID_COVER_PROMPT, cover_min_chance=HYBRID_COVER_MIN_CHANCE,
+            cover_commit=HYBRID_COVER_COMMIT, cover_prompt=HYBRID_COVER_PROMPT, cover_min_chance=HYBRID_COVER_MIN_CHANCE, cover_log=COVER_LOG_DIR,
             work_rounds=Environment.WORK_ROUNDS,
             completion_learned=COMPLETION_KNOWLEDGE == "learned",
             hold_timeout=HOLD_TIMEOUT_ROUNDS,
@@ -792,8 +796,9 @@ class Agent:
             self.recent = self.recent[-2 * HISTORY_TURNS:]
         return f"<think>{reasoning}</think>{content}" if reasoning else content
 
-    def query_yesno(self, system_prompt, message, examples):
-        """The model's probability of answering yes to one question, after solved examples. None if it cannot be read."""
+    def query_yesno(self, system_prompt, message, examples, model=None):
+        """The model's probability of answering yes to one question, after solved examples if there are any. None if it
+        cannot be read."""
         messages = [{"role": "system", "content": system_prompt}]
         for case, answer in examples:
             messages += [{"role": "user", "content": case}, {"role": "assistant", "content": answer}]
@@ -803,7 +808,7 @@ class Agent:
                  "completion_tokens": None, "finish_reason": None, "timed_out": False, "invalid_json": False}
         try:
             reply = self.client.chat.completions.create(
-                model=self.model, messages=messages, max_tokens=3, temperature=0, logprobs=True, top_logprobs=20,
+                model=model or self.model, messages=messages, max_tokens=3, temperature=0, logprobs=True, top_logprobs=20,
                 extra_body={"chat_template_kwargs": {"enable_thinking": False, "thinking": False}}, timeout=LLM_TIME_LIMIT_SECONDS)
             choice = reply.choices[0]
             text = choice.message.content or ""
@@ -1541,9 +1546,15 @@ class AgentHandler:
 
         def ask(system_prompt, user_prompt, key, ids):
             if key == "truth":       # cover_prompt "oracle" only: the one place where ground truth reaches a planner
-                return self._actually_covered(agent_index, int(ids[0].split("_")[1]))
+                truth = self._actually_covered(agent_index, int(ids[0].split("_")[1]))
+                agent.hybrid.last_truth = truth
+                if COVER_ANSWER_ERRORS is None:
+                    return truth
+                rng = random.Random(f"{self.seed}:{self.num_rounds}:{agent_index}:{ids[0]}")      # its own stream: nothing else changes
+                return truth != (rng.random() < COVER_ANSWER_ERRORS[0 if truth else 1])
             if key == "yesno":
-                p = agent.query_yesno(system_prompt, user_prompt, coverage_examples())
+                p = (agent.query_yesno(system_prompt, user_prompt, [], COVER_MODEL) if HYBRID_COVER_PROMPT == "finetuned"
+                     else agent.query_yesno(system_prompt, user_prompt, coverage_examples()))
                 truth = self._actually_covered(agent_index, int(ids[0].split("_")[1]))
                 print(f"[COVER QUESTION] drone {agent_index} {ids[0]} (actual: {'yes' if truth else 'no'}) "
                       f"P(yes)={'unreadable' if p is None else f'{p:.3f}'}: {json.dumps(user_prompt)}")

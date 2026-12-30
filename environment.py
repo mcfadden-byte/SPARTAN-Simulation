@@ -192,6 +192,7 @@ class Environment:
     
     DEFAULT_WIND = (0.0, 0.0) # (North, East)
 
+    TASK_MIX = ((6, 12), (1, 4), (2, 4))   # fewest and most Exclusive, Joint and Sequential tasks in a mission
     WORK_ROUNDS = 0   # 0: a task is served by arriving, and an arriving drone sees whether it is complete.
                       # W > 0: serving a task takes W rounds of work on site (a survey) and leaves no visible trace. A drone
                       # knows a task is complete only if it finished it itself or a teammate told it; one that does not know
@@ -220,9 +221,9 @@ class Environment:
                 self.target_locations.append(TargetLocation(random.uniform(-area_size_m, area_size_m), random.uniform(-area_size_m, area_size_m)))
             case 1:
                 self._spawn_targets({
-                    TargetType.EXCLUSIVE: random.randint(6, 12),
-                    TargetType.JOINT: random.randint(1, 4),
-                    TargetType.SEQUENTIAL: random.randint(2, 4),
+                    TargetType.EXCLUSIVE: random.randint(*self.TASK_MIX[0]),
+                    TargetType.JOINT: random.randint(*self.TASK_MIX[1]),
+                    TargetType.SEQUENTIAL: random.randint(*self.TASK_MIX[2]),
                 })
                 self._spawn_vision_obstacles(1)
                 if self.BRIEF in ("zones", "sites"):

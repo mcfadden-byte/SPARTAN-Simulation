@@ -35,7 +35,9 @@ Implements the architecture proposed in "Collaborative Autonomy under Limited Co
 Each drone owns one HybridPlanner. Nothing here is shared between drones; everything a planner
 knows arrives through the scene dict that AgentHandler builds for that drone.
 """
+import json
 import math
+import os
 import re
 import time
 from collections import Counter
@@ -84,10 +86,12 @@ class HybridConfig:
                                       # coverage questions only; the brief is never read or shown) or "both"
     cover_prompt: str = "timeline"     # "timeline": elapsed-time evidence, answered with a chance; "v1": yes/no; "examples": one
                                        # target per call after solved examples, using the model's probability of "yes";
+                                       # "finetuned": the same question to the fine-tuned model, without examples;
                                        # "never": no LLM call, always "not covered" (control); "oracle": no LLM call, always
                                        # the true answer (control: the most these questions can be worth). Learned completions only.
     work_rounds: int = 0               # rounds of on-site work a task takes (0: served by arriving)
     cover_min_chance: int = 70         # timeline: a target counts as covered from this chance (percent) up
+    cover_log: str | None = None      # folder in which each coverage question is saved with its true answer ("oracle" only)
     cover_commit: bool = True         # in-flight coverage questions: only asked when there is some evidence about a
                                       # silent teammate, which the prompt lists, and answered yes or no. False: the
                                       # earlier question, which also allowed "unknown" and listed no evidence
@@ -111,7 +115,7 @@ class HybridConfig:
         return (f"llm={int(self.use_llm)},msg={int(self.use_messages)},types={int(self.share_types)},"
                 f"ttl={self.belief_ttl},mttl={self.memory_ttl},stale={self.stale_fallback},frame={self.framing},"
                 f"slots={self.slot_rule},prior={self.brief_mode},hold={self.hold_timeout}/{self.hold_cooldown},sheet={int(self.brief_worksheet)},enc={self.encoding},"
-                f"stages={self.stages},commit={int(self.cover_commit)},cover={self.cover_prompt}{self.cover_min_chance if self.cover_prompt in ('timeline', 'examples', 'stats') else ''},work={self.work_rounds},learn={int(self.completion_learned)}"
+                f"stages={self.stages},commit={int(self.cover_commit)},cover={self.cover_prompt}{self.cover_min_chance if self.cover_prompt in ('timeline', 'examples', 'finetuned', 'stats') else ''},work={self.work_rounds},learn={int(self.completion_learned)}"
                 f"{'' if self.message_max_chars is None else f',fit={self.message_max_chars}'}")
 
 
@@ -1242,7 +1246,7 @@ class HybridPlanner:
     def _ask_nodes(self, ask_llm, questions, targets, scene, rnd, launch=False):
         """One LLM call for the given (kind, target) questions; valid answers are stored, the rest count as unknown.
         launch=True asks them with the brief-reading prompt instead of the in-flight one."""
-        if not launch and self.cfg.completion_learned and self.cfg.cover_prompt in ("examples", "never", "oracle", "stats"):
+        if not launch and self.cfg.completion_learned and self.cfg.cover_prompt in ("examples", "finetuned", "never", "oracle", "stats"):
             for kind, i in [q for q in questions if q[0] == "cover"]:
                 self._ask_covered(ask_llm, i, targets, scene, rnd)
             questions = [q for q in questions if q[0] != "cover"]
@@ -1282,16 +1286,20 @@ class HybridPlanner:
                 self.last_node_answers.append((kind, i, value))
 
     def _ask_covered(self, ask_llm, i, targets, scene, rnd):
-        """One coverage question by itself ("examples"), or a no-LLM control: always no ("never"), the truth ("oracle") or
+        """One coverage question by itself ("examples", "finetuned"), or a no-LLM control: always no ("never"), the truth ("oracle") or
         a statistical model that sees the same text ("stats")."""
         self.stats["node_questions"] += 1
         value = False
         if self.cfg.cover_prompt == "oracle":
             value = ask_llm(None, None, "truth", [f"cover_{i}"])      # answered by the simulator, not the LLM
+            if self.cfg.cover_log:
+                with open(os.path.join(self.cfg.cover_log, f"{os.getpid()}.jsonl"), "a") as f:
+                    f.write(json.dumps({"mission": f"{targets[0].north_m:.3f}", "drone": self.me, "round": rnd, "target": i,
+                                        "case": self.case_text(i, targets, scene, self.silent(), rnd), "answer": bool(self.last_truth)}) + "\n")
         if self.cfg.cover_prompt == "stats":
             case = self.case_text(i, targets, scene, self.silent(), rnd)
             value = 100 * coverage_model.chance(case, self.cfg.work_rounds) >= self.cfg.cover_min_chance
-        if self.cfg.cover_prompt == "examples":
+        if self.cfg.cover_prompt in ("examples", "finetuned"):
             self.queries += 1
             p = ask_llm(CASE_SYSTEM_PROMPT.format(work=CASE_WORK.format(rounds=self.cfg.work_rounds) if self.cfg.work_rounds else ""),
                         self.case_text(i, targets, scene, self.silent(), rnd), "yesno", [f"cover_{i}"])

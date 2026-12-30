@@ -542,12 +542,19 @@ def parse_args():
     parser.add_argument("--llm-stages", choices=["both", "pre", "during"], default=None,
                         help="hybrid: which LLM stages run. pre = only the brief read at launch; during = only the "
                              "in-flight coverage questions, without the brief (HYBRID_LLM_STAGES)")
-    parser.add_argument("--cover-prompt", choices=["timeline", "v1", "examples", "never", "oracle", "stats"], default=None,
-                        help="in-flight coverage questions: wording, never = no LLM, always 'not covered', oracle = no LLM, "
+    parser.add_argument("--cover-prompt", choices=["timeline", "v1", "examples", "finetuned", "never", "oracle", "stats"], default=None,
+                        help="in-flight coverage questions: wording, finetuned = the fine-tuned model (COVER_MODEL), never = no LLM, always 'not covered', oracle = no LLM, "
                              "always the true answer, or stats = no LLM, a statistical model (HYBRID_COVER_PROMPT)")
     parser.add_argument("--cover-min-chance", type=int, default=None,
                         help="chance (percent) from which a target counts as covered (HYBRID_COVER_MIN_CHANCE)")
     parser.add_argument("--num-agents", type=_positive_int, default=None, help="drones in the team (NUM_AGENTS)")
+    parser.add_argument("--area", type=_positive_int, default=None, help="side of the square mission area in meters (AREA_SIZE_M)")
+    parser.add_argument("--task-mix", default=None, metavar="E-E/J-J/S-S",
+                        help="fewest-most Exclusive, Joint and Sequential tasks, e.g. 6-12/1-4/2-4 (Environment.TASK_MIX)")
+    parser.add_argument("--log-questions", default=None, metavar="FOLDER",
+                        help="with --cover-prompt oracle: save every coverage question with its true answer (COVER_LOG_DIR)")
+    parser.add_argument("--answer-errors", default=None, metavar="MISS,FALSE",
+                        help="with --cover-prompt oracle: share of true 'yes' answered 'no' and of true 'no' answered 'yes' (COVER_ANSWER_ERRORS)")
     parser.add_argument("--work-rounds", type=int, default=None,
                         help="rounds of on-site work per task, leaving no visible trace; 0 = served by arriving (Environment.WORK_ROUNDS)")
     parser.add_argument("--cover-commit", choices=["on", "off"], default=None,
@@ -723,6 +730,22 @@ def apply_agent_settings(args):
     if args.num_agents is not None:
         global NUM_AGENTS
         NUM_AGENTS = args.num_agents
+    if args.area is not None:
+        global AREA_SIZE_M
+        AREA_SIZE_M = args.area
+    if args.task_mix is not None:
+        Environment.TASK_MIX = tuple(tuple(int(n) for n in part.split("-")) for part in args.task_mix.split("/"))
+        if len(Environment.TASK_MIX) != 3 or any(len(part) != 2 for part in Environment.TASK_MIX):
+            sys.exit("--task-mix needs three ranges, e.g. 6-12/1-4/2-4")
+    if (args.log_questions or args.answer_errors) and agent_mod.HYBRID_COVER_PROMPT != "oracle":
+        sys.exit("--log-questions and --answer-errors need --cover-prompt oracle")
+    if args.log_questions:
+        os.makedirs(args.log_questions, exist_ok=True)
+        agent_mod.COVER_LOG_DIR = os.path.abspath(args.log_questions)
+    if args.answer_errors:
+        agent_mod.COVER_ANSWER_ERRORS = tuple(float(x) for x in args.answer_errors.split(","))
+    if agent_mod.HYBRID_COVER_PROMPT == "finetuned" and agent_mod.COMPLETION_KNOWLEDGE != "learned":
+        sys.exit("--cover-prompt finetuned needs --completion-knowledge learned")
     if agent_mod.HYBRID_COVER_PROMPT == "stats":
         if agent_mod.COMPLETION_KNOWLEDGE != "learned":
             sys.exit("--cover-prompt stats needs --completion-knowledge learned")

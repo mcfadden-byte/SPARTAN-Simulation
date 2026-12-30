@@ -11,7 +11,7 @@ import os
 import statistics as st
 import sys
 
-ORDER = ["htn", "htn_rule", "htn_oracle", "llm", "spartan", "spartan_rule", "spartan_stats", "spartan_oracle", "spartan_pre", "spartan_during",
+ORDER = ["htn", "htn_rule", "htn_oracle", "llm", "spartan_ft", "spartan_during_ft", "spartan", "spartan_rule", "spartan_stats", "spartan_oracle", "spartan_pre", "spartan_during",
          "spartan_during_rule", "spartan_during_stats", "spartan_during_oracle"]
 
 

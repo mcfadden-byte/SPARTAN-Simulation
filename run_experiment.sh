@@ -4,6 +4,8 @@
 #
 #   bash run_experiment.sh pilot        20 missions at q = 0.2, 0.4, 1
 #   bash run_experiment.sh full         100 missions at q = 0, 0.2, 0.4, 0.6, 0.8, 1
+#   bash run_experiment.sh paper        the final test of the paper: 10 UAVs, 20 rounds of work, the 100 missions of seeds_final.txt, all six q.
+#                                       Needs the fine-tuned model on the server as well; see README.md
 #   bash run_experiment.sh nollm-full   only the two planners that need no LLM (no GPU); nollm-pilot likewise
 #
 # WORK (default 10): rounds of on-site work a task takes. Finished work leaves no visible trace, so a UAV that was not told
@@ -21,6 +23,8 @@
 # Results go to a "results" folder NEXT TO this repository; set RESULTS to a full path to put them somewhere else.
 # Other settings (environment variables): SEEDS (file), COMPLETIONS (instant|learned), OUTAGE_ROUNDS, BRIEF, METHODS, QS, RUNS,
 #   COVER (in-flight question: examples|timeline|v1).
+# spartan_ft and spartan_during_ft: SPARTAN with the fine-tuned model for the in-flight question (served as COVER_MODEL, default "cover"),
+#   "covered" from FT_CHANCE percent up (default 90).
 # Controls that are not in the default METHODS: spartan_oracle and spartan_during_oracle are spartan and spartan_during with
 #   every in-flight coverage question answered correctly. spartan_oracle still needs the LLM to read the brief;
 #   spartan_during_oracle needs no LLM.
@@ -30,23 +34,29 @@
 set -u
 cd "$(dirname "$0")" || exit 1      # works from any folder
 MODE=${1:-pilot}
+if [ "$MODE" = paper ]; then
+  WORK=${WORK:-20}; UAVS=${UAVS:-10}; SEEDS=${SEEDS:-seeds_final.txt}
+  METHODS=${METHODS:-"htn spartan_ft spartan_during_ft spartan_pre spartan spartan_during spartan_during_rule spartan_during_oracle llm"}
+fi
 WORK=${WORK:-10}
 UAVS=${UAVS:-5}
 STATS_CHANCE=${STATS_CHANCE:-90}
+FT_CHANCE=${FT_CHANCE:-90}
 JOBS=${JOBS:-4}
 PARALLEL=${PARALLEL:-12}
 OUTAGE_ROUNDS=${OUTAGE_ROUNDS:-20}
 BRIEF=${BRIEF:-sites}
 COMPLETIONS=${COMPLETIONS:-learned}
-if [ "$WORK" -gt 0 ]; then SEEDS=${SEEDS:-seeds_work.txt}; COVER=${COVER:-examples}; else SEEDS=${SEEDS:-seeds_100.txt}; COVER=${COVER:-timeline}; fi
+SEEDS=${SEEDS:-seeds_work.txt}
+if [ "$WORK" -gt 0 ]; then COVER=${COVER:-examples}; else COVER=${COVER:-timeline}; fi
 METHODS=${METHODS:-"spartan spartan_rule spartan_pre spartan_during htn htn_oracle llm"}
 case "$MODE" in
   nollm-*) METHODS="htn htn_oracle"; MODE=${MODE#nollm-} ;;
 esac
 case "$MODE" in
   pilot) QS=${QS:-"0.2 0.4 1.0"}; RUNS=${RUNS:-20} ;;
-  full)  QS=${QS:-"0.4 0.2 0.6 0.0 0.8 1.0"}; RUNS=${RUNS:-100} ;;
-  *) echo "usage: bash run_experiment.sh pilot|full|nollm-pilot|nollm-full"; exit 2 ;;
+  full|paper)  QS=${QS:-"0.4 0.2 0.6 0.0 0.8 1.0"}; RUNS=${RUNS:-100} ;;
+  *) echo "usage: bash run_experiment.sh pilot|full|paper|nollm-pilot|nollm-full"; exit 2 ;;
 esac
 [ -f "$SEEDS" ] || { echo "seed file $SEEDS not found in $(pwd)"; exit 2; }
 RESULTS=${RESULTS:-$(cd .. && pwd)/results/bursty_${MODE}_${COMPLETIONS}_work$WORK$([ "$UAVS" -eq 5 ] || echo "_uavs$UAVS")}
@@ -64,6 +74,8 @@ run_setting() {      # method, q
     htn_oracle)     flags="--planner htn --type-prior oracle"; llm=0 ;;
     llm)            flags="--planner llm" ;;
     spartan)        flags="--planner hybrid --llm-stages both --cover-prompt $COVER" ;;
+    spartan_ft)     flags="--planner hybrid --llm-stages both --cover-prompt finetuned --cover-min-chance $FT_CHANCE" ;;
+    spartan_during_ft) flags="--planner hybrid --llm-stages during --cover-prompt finetuned --cover-min-chance $FT_CHANCE" ;;
     spartan_rule)   flags="--planner hybrid --llm-stages both --cover-prompt never" ;;
     spartan_oracle) flags="--planner hybrid --llm-stages both --cover-prompt oracle" ;;
     spartan_during_oracle) flags="--planner hybrid --llm-stages during --cover-prompt oracle"; llm=0 ;;

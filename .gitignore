@@ -230,3 +230,11 @@ __marimo__/
 # Local virtual environment and unused weather / airport data
 /tuclar/
 /data/
+
+# Fine-tuning output
+/questions/
+/trained/
+/adapter/
+/cutoff/
+*.pt
+*.safetensors
